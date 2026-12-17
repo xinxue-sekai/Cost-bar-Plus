@@ -1,0 +1,5 @@
+﻿数字源自 Lilita One（Juan Montoreano）。保留数字原始轮廓，调整左右留白使数字等宽，修改后的字体使用 RulerDigits 和 BarNum 名称。
+中文源自 Resource Han Rounded SC 的 Medium 和 Bold。修改后的 Ruler Rounded SC 合并了上述数字，并选取常用简体中文、扩展 A 区及界面常用字符。
+字体仅随此程序加载，无需安装到 Windows。数字和中文原作及相应改版均遵循 SIL Open Font License 1.1，请保留同目录的两份许可文件。
+Lilita One — https://github.com/google/fonts/tree/main/ofl/lilitaone
+Resource Han Rounded SC — https://github.com/CyanoHao/Resource-Han-Rounded/releases/tag/v0.990

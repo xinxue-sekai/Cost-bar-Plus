@@ -1,0 +1,8 @@
+[package]
+name = "ruler-recorder"
+version = "2.3.2"
+edition.workspace = true
+default-run = "ruler-recorder"
+
+[dependencies]
+ruler-core = { path = "../ruler-core" }

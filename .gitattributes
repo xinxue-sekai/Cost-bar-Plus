@@ -1,0 +1,10 @@
+* text=auto
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.rs text eol=lf
+*.slint text eol=lf
+*.png binary
+*.ico binary
+*.ttf binary
+*.otf binary
+*.csv -text
