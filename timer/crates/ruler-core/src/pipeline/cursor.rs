@@ -4,8 +4,8 @@
 //! [`ConsumerPolicy`] that controls how the pipeline delivers frames to it,
 //! and a [`Cursor`] that records the consumer's position in the frame stream.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::frame::FrameId;
 
@@ -20,6 +20,8 @@ use super::frame::FrameId;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsumerPolicy {
     InOrder,
+    /// InOrder delivery with periodic wait heartbeats for cancellable consumers.
+    InOrderCancellable,
     SkipToLatest,
 }
 
@@ -27,6 +29,7 @@ impl ConsumerPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
             ConsumerPolicy::InOrder => "in-order",
+            ConsumerPolicy::InOrderCancellable => "in-order-cancellable",
             ConsumerPolicy::SkipToLatest => "skip-to-latest",
         }
     }

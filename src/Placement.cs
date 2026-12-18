@@ -75,6 +75,9 @@ internal sealed class FieldGrid {
     public int rows,cols;
     public double aspect;
     public bool paused;
+    // false: u/v are the four corner cell centres (legacy JSON default).
+    // true: u/v are the outer boundary vertices TL,TR,BR,BL divided into rows x cols cells.
+    public bool vertices;
     // A drag shifts the camera. Paused calibrations keep the original
     // anchors for editing. Convert the four centres once for map lookup.
     // Approximate fit to corresponding terrain landmarks in the supplied
@@ -92,7 +95,7 @@ internal sealed class FieldGrid {
         return g;
     }
     public double[] u=new double[4],v=new double[4];
-    public FieldGrid Copy(){return new FieldGrid{rows=rows,cols=cols,aspect=aspect,paused=paused,u=(double[])u.Clone(),v=(double[])v.Clone()};}
+    public FieldGrid Copy(){return new FieldGrid{rows=rows,cols=cols,aspect=aspect,paused=paused,vertices=vertices,u=(double[])u.Clone(),v=(double[])v.Clone()};}
     public bool Valid(){
         if(rows<2||cols<2||rows>40||cols>40||!(aspect>=.7&&aspect<=4.1)||
             u==null||v==null||u.Length!=4||v.Length!=4)return false;
@@ -113,8 +116,21 @@ internal sealed class FieldGrid {
     }
     public PointF At(double col,double row){
         double a,b,d,e,g,h;Transform(out a,out b,out d,out e,out g,out h);
-        double s=col/(cols-1),t=row/(rows-1),q=1+g*s+h*t;
+        double s=vertices?(col+.5)/cols:col/(cols-1),t=vertices?(row+.5)/rows:row/(rows-1),q=1+g*s+h*t;
         return new PointF((float)((a*s+b*t+u[0])/q),(float)((d*s+e*t+v[0])/q));
+    }
+    // Outer boundary quad TL,TR,BR,BL. Legacy grids extend half a cell beyond
+    // their outer corner centres; vertex grids use the stored vertices directly.
+    public PointF[] Boundary(){
+        double a,b,d,e,g,h;Transform(out a,out b,out d,out e,out g,out h);
+        double cs=vertices||cols<2?0:.5/(cols-1),rs=vertices||rows<2?0:.5/(rows-1);
+        double[] s={-cs,1+cs,1+cs,-cs},t={-rs,-rs,1+rs,1+rs};
+        var p=new PointF[4];
+        for(int i=0;i<4;i++){
+            double q=1+g*s[i]+h*t[i];
+            p[i]=new PointF((float)((a*s[i]+b*t[i]+u[0])/q),(float)((d*s[i]+e*t[i]+v[0])/q));
+        }
+        return p;
     }
     public bool Lookup(Placement p,out int row,out int col){
         row=col=0;
@@ -125,7 +141,13 @@ internal sealed class FieldGrid {
         double det=a*e-b*d;
         if(Math.Abs(det)<1e-7)return false;
         double x=p.x-u[0],y=p.y-v[0];
-        double c=(x*e-b*y)/det*(cols-1),r=(a*y-x*d)/det*(rows-1);
+        double s=(x*e-b*y)/det,t=(a*y-x*d)/det;
+        if(vertices){
+            if(!(s>=-1e-6&&s<=1+1e-6&&t>=-1e-6&&t<=1+1e-6))return false;
+            s=Math.Max(0,Math.Min(1,s));t=Math.Max(0,Math.Min(1,t));
+            row=Math.Min(rows,(int)Math.Floor(t*rows)+1);col=Math.Min(cols,(int)Math.Floor(s*cols)+1);return true;
+        }
+        double c=s*(cols-1),r=t*(rows-1);
         if(!(c>-.5&&c<cols-.5&&r>-.5&&r<rows-.5))return false;
         row=(int)Math.Floor(r+.5)+1;col=(int)Math.Floor(c+.5)+1;return true;
     }

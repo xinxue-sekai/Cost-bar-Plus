@@ -54,19 +54,19 @@ class SoftButton : Button {
 }
 sealed class WindowCard:SoftButton {
     public GameWindow W;public bool Selected;
-    public WindowCard(GameWindow w){W=w;Text=w.Label;AccessibleName=w.Label+" "+w.Title;Height=78;}
+    public WindowCard(GameWindow w){W=w;Text=w.Label;AccessibleName=w.Label+" "+w.Title;Height=88;}
     protected override void OnPaint(PaintEventArgs e){
         var g=e.Graphics;g.Clear(Color.White);g.SmoothingMode=SmoothingMode.AntiAlias;
         var c=Selected?PaintUI.Teal:PaintUI.Muted;
         PaintUI.Box(g,new Rectangle(2,2,Width-5,Height-5),Selected?PaintUI.Light:Over?Color.FromArgb(246,250,252):Color.White,11,
             Selected||Focused&&ShowFocusCues?PaintUI.Teal:PaintUI.Line,Selected?1.8f:1);
-        PaintUI.Device(g,20,27,W.Game,c);
-        PaintUI.Txt(g,W.Label,new Rectangle(63,12,Width-94,28),16,PaintUI.Ink,true);
+        PaintUI.Device(g,20,32,W.Game,c);
+        PaintUI.Txt(g,W.Label,new Rectangle(63,14,Width-94,32),17,PaintUI.Ink,true);
         string sub=!W.Exists?"尚未打开":W.Minimized?"已最小化，请还原":W.Title;
-        PaintUI.Txt(g,sub,new Rectangle(63,39,Width-96,24),13,PaintUI.Muted);
+        PaintUI.Txt(g,sub,new Rectangle(63,45,Width-96,26),14,PaintUI.Muted);
         if(Selected){
-            using(var b=new SolidBrush(c))g.FillEllipse(b,Width-33,30,17,17);
-            using(var p=new Pen(Color.White,1.9f))g.DrawLines(p,new[]{new Point(Width-29,38),new Point(Width-26,41),new Point(Width-20,35)});
+            using(var b=new SolidBrush(c))g.FillEllipse(b,Width-33,35,17,17);
+            using(var p=new Pen(Color.White,1.9f))g.DrawLines(p,new[]{new Point(Width-29,43),new Point(Width-26,46),new Point(Width-20,40)});
         }
     }
 }
@@ -99,8 +99,8 @@ sealed class PreviewSurface : Panel {
                 using(var b=new SolidBrush(Color.FromArgb(255,208,127)))g.FillEllipse(b,x+13,y-16,9,9);
                 g.DrawLine(p,x-53,y+1,x+53,y+1);
             }
-            PaintUI.Txt(g,Heading??"",new Rectangle(8,y+58,Width-16,29),19,Color.White,true,true);
-            PaintUI.Txt(g,Line??"",new Rectangle(6,y+90,Width-12,26),14,Color.FromArgb(193,216,224),false,true);
+            PaintUI.Txt(g,Heading??"",new Rectangle(8,y+58,Width-16,31),21,Color.White,true,true);
+            PaintUI.Txt(g,Line??"",new Rectangle(6,y+92,Width-12,28),15,Color.FromArgb(193,216,224),false,true);
         }
     }
 }
@@ -116,38 +116,55 @@ sealed class Picker:Form {
     readonly CheckBox record=new CheckBox();
     public GameWindow Current {get{return tiles.Where(c=>c.Selected).Select(c=>c.W).FirstOrDefault();}}
     SoftButton ActionButton(string text,int x,int y,int w,int h,Action action,bool main=false,bool quiet=false){
-        var b=new SoftButton{Text=text,Font=Style.F(main?17:14,true),Primary=main,Quiet=quiet,Bounds=new Rectangle(x,y,w,h)};
+        var b=new SoftButton{Text=text,Font=Style.F(main?19:15,true),Primary=main,Quiet=quiet,Bounds=new Rectangle(x,y,w,h)};
         b.Click+=delegate{action();};Controls.Add(b);return b;
     }
     public Picker(){
-        Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);Text="明日方舟费用尺";ClientSize=new Size(884,552);BackColor=Color.White;MaximizeBox=false;
-        Font=Style.F(15);StartPosition=FormStartPosition.CenterScreen;AutoScaleMode=AutoScaleMode.None;
-        DoubleBuffered=true;FormBorderStyle=FormBorderStyle.FixedSingle;
-        Style.Text(this,"选择游戏窗口",30,18,469,42,27,PaintUI.Ink,true);
-        Style.Text(this,"选择你正在玩的窗口，确认右侧画面后再开始。",31,60,465,29,15,PaintUI.Muted);
-        record.Bounds=new Rectangle(510,23,195,33);record.Text="同时记录操作";record.Checked=Engine.Saved;
-        record.Font=Style.F(16,true);record.ForeColor=PaintUI.Teal;Controls.Add(record);
-        var explain=Style.Text(this,"",511,55,205,27,13,PaintUI.Muted);
+        Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);Text="明日方舟费用尺";ClientSize=new Size(980,660);BackColor=Color.White;
+        MaximizeBox=true;MinimizeBox=true;MinimumSize=new Size(930,620);
+        Font=Style.F(16);StartPosition=FormStartPosition.CenterScreen;AutoScaleMode=AutoScaleMode.Dpi;
+        DoubleBuffered=true;FormBorderStyle=FormBorderStyle.Sizable;
+        Style.Text(this,"选择游戏窗口",30,16,470,42,29,PaintUI.Ink,true);
+        Style.Text(this,"选择你正在玩的窗口，确认右侧画面后再开始。",31,58,470,32,16,PaintUI.Muted);
+        record.Bounds=new Rectangle(596,20,200,38);record.Text="同时记录操作";record.Checked=Engine.Saved;
+        record.Font=Style.F(17,true);record.ForeColor=PaintUI.Teal;record.Anchor=AnchorStyles.Top|AnchorStyles.Right;Controls.Add(record);
+        var explain=Style.Text(this,"",596,58,200,28,14,PaintUI.Muted);
+        explain.Anchor=AnchorStyles.Top|AnchorStyles.Right;
         Action reflect=()=>{explain.Text=record.Checked?"进入战斗后自动记录":"仅计时和提示，可随时开启";};
         record.CheckedChanged+=delegate{reflect();};reflect();
-        ActionButton("查看历史记录",718,31,134,39,()=>{History=true;DialogResult=DialogResult.OK;});
-        Style.Text(this,"游戏窗口",31,112,145,32,16,PaintUI.Ink,true);
-        refresh=ActionButton("重新查找",202,110,96,34,()=>Scan(true),false,true);
-        cards.Bounds=new Rectangle(28,151,273,212);Controls.Add(cards);
-        ActionButton("其他连接方式",28,368,271,42,()=>Confirm(null));
-        Style.Text(this,"手动选择模拟器、设备或录像",32,412,276,26,13,PaintUI.Muted);
-        Style.Text(this,"画面预览",328,112,220,32,16,PaintUI.Ink,true);
-        state=Style.Text(this,"",573,113,276,30,14,PaintUI.Teal,true);state.TextAlign=ContentAlignment.MiddleRight;
-        preview.Bounds=new Rectangle(330,153,522,285);Controls.Add(preview);
-        hint=Style.Text(this,"",31,478,615,49,15,PaintUI.Muted);
-        start=ActionButton("开始识别",672,479,181,49,()=>Confirm(Current),true);
+        var history=ActionButton("查看历史记录",812,26,140,44,()=>{History=true;DialogResult=DialogResult.OK;});
+        history.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        Style.Text(this,"游戏窗口",31,110,150,34,17,PaintUI.Ink,true);
+        refresh=ActionButton("重新查找",202,108,108,40,()=>Scan(true),false,true);
+        cards.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left;
+        cards.Bounds=new Rectangle(28,153,276,305);Controls.Add(cards);
+        var other=ActionButton("其他连接方式",28,470,276,44,()=>Confirm(null));
+        other.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        var manual=Style.Text(this,"手动选择模拟器、设备或录像",32,518,272,28,14,PaintUI.Muted);
+        manual.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        Style.Text(this,"画面预览",332,110,220,34,17,PaintUI.Ink,true);
+        state=Style.Text(this,"",672,112,280,32,15,PaintUI.Teal,true);state.TextAlign=ContentAlignment.MiddleRight;
+        state.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        preview.Bounds=new Rectangle(332,153,620,391);
+        preview.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+        preview.Resize+=delegate{if(preview.Live&&Current!=null)preview.Live=AttachPreview(Current);};
+        Controls.Add(preview);
+        hint=Style.Text(this,"",31,583,715,54,16,PaintUI.Muted);
+        hint.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+        start=ActionButton("开始识别",762,583,190,54,()=>Confirm(Current),true);
+        start.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
         AcceptButton=start;
         timer.Tick+=delegate{Scan(false);};
         FormClosed+=delegate{timer.Stop();timer.Dispose();mirror.Dispose();};
         KeyPreview=true;KeyDown+=delegate(object sender,KeyEventArgs a){if(a.KeyCode==Keys.Escape)Close();};
     }
+    bool AttachPreview(GameWindow window){
+        if(window==null||!window.Exists||window.Minimized||IsDisposed)return false;
+        var slot=preview.Bounds;slot.Inflate(-6,-6);
+        return mirror.Attach(Handle,window.Handle,slot);
+    }
     protected override void OnPaint(PaintEventArgs e){
-        base.OnPaint(e);using(var p=new Pen(PaintUI.Line)){e.Graphics.DrawLine(p,0,100,Width,100);e.Graphics.DrawLine(p,0,456,Width,456);}
+        base.OnPaint(e);using(var p=new Pen(PaintUI.Line)){e.Graphics.DrawLine(p,0,100,Width,100);e.Graphics.DrawLine(p,0,Height-100,Width,Height-100);}
     }
     protected override void OnShown(EventArgs e){base.OnShown(e);Scan(false);timer.Start();}
     void Scan(bool force){
@@ -164,7 +181,7 @@ sealed class Picker:Form {
         tiles.Clear();
         for(int i=0;i<windows.Count;i++){
             var win=windows[i];
-            var card=new WindowCard(win){Left=0,Top=i*85,Width=windows.Count>2?250:273};
+            var card=new WindowCard(win){Left=0,Top=i*95,Width=windows.Count>2?250:273};
             card.Click+=delegate{userPicked=true;Choose(win);};
             tiles.Add(card);cards.Controls.Add(card);
         }
@@ -177,10 +194,7 @@ sealed class Picker:Form {
         mirror.Dispose();preview.Live=false;
         bool multi=tiles.Count(c=>c.W.Exists&&c.W.Game==w.Game)>1;
         bool ready=w.Exists&&!w.Minimized;
-        if(ready){
-            var slot=preview.Bounds;slot.Inflate(-6,-6);
-            preview.Live=mirror.Attach(Handle,w.Handle,slot);
-        }
+        if(ready) preview.Live=AttachPreview(w);
         start.Enabled=ready;
         start.Text=multi&&ready?"选择实例":"开始识别";
         string app=w.Game=="mumu"?"MuMu":w.Game=="window"?"PC 客户端":"雷电模拟器";

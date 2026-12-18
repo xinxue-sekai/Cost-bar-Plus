@@ -1,6 +1,8 @@
 use std::{
     fmt, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -107,16 +109,7 @@ impl RulerConfig {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent).map_err(|source| RulerConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        }
-        fs::write(path, contents).map_err(|source| RulerConfigError::Io {
+        write_atomic(path, contents.as_bytes()).map_err(|source| RulerConfigError::Io {
             path: path.to_path_buf(),
             source,
         })
@@ -171,6 +164,57 @@ impl RulerConfig {
             replay_fps: self.replay_fps,
         })
     }
+}
+
+/// Write `contents` to a sibling temp file in the destination directory and
+/// atomically rename it over `path`, so a failed write never truncates an
+/// existing valid config. The temp file is removed on any failure.
+fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.json");
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_exists = None;
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_exists = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        return Ok(());
+    }
+    Err(last_exists.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create unique temp file for config",
+        )
+    }))
 }
 
 #[derive(Debug)]
@@ -231,6 +275,67 @@ mod tests {
         assert!(path.is_file());
         let loaded = RulerConfig::load_from_path(&path).unwrap();
         assert_eq!(loaded.capture_type, "replay");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_to_path_atomically_replaces_existing_file() {
+        let root = unique_temp_dir("ruler_config_replace");
+        let path = root.join("config.json");
+        let mut first = minimal_config();
+        first.capture_type = "adb".to_string();
+        first.save_to_path(&path).unwrap();
+
+        let mut second = minimal_config();
+        second.capture_type = "mumu".to_string();
+        second.telemetry_enabled = Some(true);
+        second.save_to_path(&path).unwrap();
+
+        let loaded = RulerConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded.capture_type, "mumu");
+        assert_eq!(loaded.telemetry_enabled, Some(true));
+        let entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.json")]);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_save_keeps_existing_content_and_cleans_temp() {
+        let root = unique_temp_dir("ruler_config_fail");
+        fs::create_dir_all(root.join("config.json")).unwrap();
+        let marker = root.join("config.json").join("marker.txt");
+        fs::write(&marker, "keep").unwrap();
+
+        // Renaming over a directory fails; the destination and its contents
+        // must be untouched and the temp file cleaned up.
+        assert!(
+            minimal_config()
+                .save_to_path(root.join("config.json"))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("config.json")]);
+
+        // A parent path that cannot be created as a directory fails cleanly.
+        let blocker = root.join("blocker");
+        fs::write(&blocker, "file").unwrap();
+        assert!(
+            minimal_config()
+                .save_to_path(blocker.join("config.json"))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&blocker).unwrap(), "file");
 
         let _ = fs::remove_dir_all(root);
     }

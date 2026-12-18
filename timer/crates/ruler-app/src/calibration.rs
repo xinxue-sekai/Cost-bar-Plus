@@ -12,12 +12,45 @@ use ruler_core::{
     analysis::{
         calibration::infer_calibration_from_samples_with_ui_scaler_and_total_bar_width, scanner,
     },
-    pipeline::ConsumerPipe,
+    pipeline::{ConsumerPipe, pipe::FrameWait},
 };
+use std::time::Duration;
 
 use crate::worker::SharedAppState;
 
 const CALIBRATION_CYCLES: usize = 2;
+const CALIBRATION_FRAME_WAIT: Duration = Duration::from_millis(100);
+
+fn wait_for_calibration_frame<T>(
+    mut receive: impl FnMut(Duration) -> Result<Option<T>, String>,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Result<T, String> {
+    loop {
+        if is_cancelled() {
+            return Err(CALIBRATION_CANCELLED.to_string());
+        }
+        if let Some(frame) = receive(CALIBRATION_FRAME_WAIT)? {
+            return Ok(frame);
+        }
+    }
+}
+
+fn recv_calibration_frame(
+    pipe: &mut ConsumerPipe,
+    is_cancelled: impl FnMut() -> bool,
+) -> Result<ruler_core::pipeline::frame::Frame, String> {
+    wait_for_calibration_frame(
+        |timeout| {
+            pipe.recv_frame_timeout(timeout)
+                .map(|result| match result {
+                    FrameWait::Frame(frame) => Some(frame),
+                    FrameWait::Timeout => None,
+                })
+                .map_err(|error| format!("calibration: recv: {error}"))
+        },
+        is_cancelled,
+    )
+}
 
 /// Sentinel error string used to distinguish a user-initiated cancellation
 /// from a real failure inside [`collect_calibration_samples`].
@@ -44,9 +77,7 @@ pub fn collect_calibration_samples(
         return Err("capture ROI has invalid width".to_string());
     }
 
-    let first_frame = pipe
-        .recv_frame()
-        .map_err(|e| format!("calibration: first frame: {e}"))?;
+    let first_frame = recv_calibration_frame(&mut pipe, || state.take_cancel_calibration())?;
     let screen_width = first_frame.width;
     let screen_height = first_frame.height;
 
@@ -172,9 +203,7 @@ pub fn collect_calibration_samples(
         }
 
         if cycle_samples.len() < CALIBRATION_CYCLES {
-            frame = pipe
-                .recv_frame()
-                .map_err(|e| format!("calibration: recv: {e}"))?;
+            frame = recv_calibration_frame(&mut pipe, || state.take_cancel_calibration())?;
         }
     }
 
@@ -266,13 +295,110 @@ impl CalibrationProgress {
 
 #[cfg(test)]
 mod tests {
-    use super::CalibrationProgress;
+    use super::{CALIBRATION_CANCELLED, CalibrationProgress, wait_for_calibration_frame};
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    #[cfg(windows)]
+    use ruler_core::pipeline::{
+        ConsumerPipe,
+        cursor::ConsumerPolicy,
+        pipe::{FrameWait, PipeServer, write_wait},
+    };
+    #[cfg(windows)]
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     fn assert_near(actual: f32, expected: f32) {
         assert!(
             (actual - expected).abs() < 0.001,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn calibration_wait_cancels_while_frame_stream_is_idle() {
+        let waits = Cell::new(0);
+        let started = Instant::now();
+        let result = wait_for_calibration_frame::<()>(
+            |_| {
+                waits.set(waits.get() + 1);
+                std::thread::sleep(Duration::from_millis(10));
+                Ok(None)
+            },
+            || waits.get() >= 3,
+        );
+
+        assert!(matches!(result, Err(ref error) if error == CALIBRATION_CANCELLED));
+        assert_eq!(waits.get(), 3);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn calibration_cancels_when_inorder_pipe_only_sends_idle_heartbeats() {
+        let server = Arc::new(PipeServer::new("calibration-cancel-test").unwrap());
+        let pipe_name = server.pipe_name().to_string();
+        let server_thread = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || {
+                let (mut pipe, policy, _) = server.accept().unwrap();
+                assert_eq!(policy, ConsumerPolicy::InOrderCancellable);
+                while write_wait(&mut pipe).is_ok() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let mut consumer =
+            ConsumerPipe::connect(&pipe_name, ConsumerPolicy::InOrderCancellable, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_test = Arc::clone(&cancel);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            cancel.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let result = wait_for_calibration_frame(
+            |timeout| {
+                consumer
+                    .recv_frame_timeout(timeout)
+                    .map(|wait| match wait {
+                        FrameWait::Frame(frame) => Some(frame),
+                        FrameWait::Timeout => None,
+                    })
+                    .map_err(|error| error.to_string())
+            },
+            || cancel_for_test.load(Ordering::SeqCst),
+        );
+
+        assert!(matches!(result, Err(ref error) if error == CALIBRATION_CANCELLED));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(consumer);
+        server.shutdown();
+        server_thread.join().unwrap();
+        canceller.join().unwrap();
+    }
+
+    #[test]
+    fn calibration_wait_returns_next_frame_after_idle_polls() {
+        let waits = Cell::new(0);
+        let frame = wait_for_calibration_frame(
+            |_| {
+                let count = waits.get() + 1;
+                waits.set(count);
+                Ok((count >= 3).then_some(count))
+            },
+            || false,
+        )
+        .expect("frame arrives after idle polls");
+
+        assert_eq!(frame, 3);
+        assert_eq!(waits.get(), 3);
     }
 
     #[test]

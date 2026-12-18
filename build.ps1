@@ -22,7 +22,9 @@ $build = Join-Path $root 'build'
 $variant = if ($OcrSource) { 'Cost-bar-Plus-local' } else { 'Cost-bar-Plus' }
 $dist = Join-Path $root "dist\$variant"
 $target = if ($env:CARGO_TARGET_DIR) {
-    [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:CARGO_TARGET_DIR))
+    $configuredTarget = $env:CARGO_TARGET_DIR
+    if (![IO.Path]::IsPathRooted($configuredTarget)) { $configuredTarget = Join-Path $timer $configuredTarget }
+    [IO.Path]::GetFullPath($configuredTarget)
 } else { Join-Path $timer 'target' }
 $flags = @('/nologo','/utf8output','/codepage:65001','/optimize+','/platform:x64',
     '/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Web.Extensions.dll','/r:System.Core.dll')
@@ -66,7 +68,7 @@ function Invoke-DesktopChecks {
     $cases = @()
     if ($Test) {
         $cases += @('BurstTests','CardIdentityTests','SkillEdgeTests','DeploymentTests',
-            'MapTests','Tests','BattleTests','ResultVisionTests')
+            'MapTests','Tests','BattleTests','ResultVisionTests','SaveQueueTests')
     }
     if ($UiTests) { $cases += @('ControlTests','UITests') }
     foreach ($case in $cases) {
