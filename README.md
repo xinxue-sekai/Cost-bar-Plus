@@ -1,11 +1,11 @@
 # Cost-bar Plus
 
-**明日方舟费用尺 · v1.0.0**  
+**明日方舟费用尺 · v1.0.1**  
 馋老呸_1203 (Bilibili) & 基维鸡尾酒 (Bilibili)
 
 Cost-bar Plus 是面向 Windows 的明日方舟战斗辅助工具：读取游戏画面，实时显示**时间与帧数**，并在暂停时校准地图、自动记录干员/召唤物/道具的落点与朝向、技能与撤退，把确认过的操作设为 **Next Step 提示轴**。计时面板可用于 OBS 窗口捕获或浏览器来源。
 
-基于 Z_06 的 [ArknightsCostBarRuler](https://github.com/ZeroAd-06/ArknightsCostBarRuler/tree/70d3826298927ba15d6145b0bd92dca8b62fa603) 修改。这里的 v1.0.0 是 Cost-bar Plus 的版本号，Rust 计时核心沿用上游包版本。
+基于 Z_06 的 [ArknightsCostBarRuler](https://github.com/ZeroAd-06/ArknightsCostBarRuler/tree/70d3826298927ba15d6145b0bd92dca8b62fa603) 修改。这里的 v1.0.1 是 Cost-bar Plus 的版本号，Rust 计时核心沿用上游包版本。
 
 [使用说明](docs/使用说明.md) · [识别与计时](docs/识别与计时.md) · [开发与测试](docs/开发与测试.md) · [第三方材料](THIRD_PARTY.md)
 
