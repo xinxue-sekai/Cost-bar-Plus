@@ -138,6 +138,30 @@ class MapTests {
         Test(matches==77,"perspective inversion across all 77 cells");
         int rr,cc;Test(!grid.Lookup(new Placement{x=.1,y=.9},out rr,out cc)&&
             !grid.Lookup(new Placement{x=.5,y=.5,aspect=2.4},out rr,out cc)&&!new FieldGrid().Valid(),"reject extrapolation, incompatible views and invalid calibration");
+        var vg=new FieldGrid{rows=7,cols=11,aspect=1280.0/720,vertices=true,u=new[]{.25,.82,.95,.18},v=new[]{.20,.10,.82,.90}};
+        int vmatches=0;
+        for(int r=0;r<vg.rows;r++)for(int c=0;c<vg.cols;c++){
+            PointF q=vg.At(c,r);var p=new Placement{x=q.X,y=q.Y};int i,j;
+            if(vg.Lookup(p,out i,out j)&&i==r+1&&j==c+1)vmatches++;
+        }
+        Test(vmatches==77&&vg.Valid()&&vg.Copy().vertices,"vertex mode perspective inversion across all 77 cells and copy keeps mode");
+        var rect=new FieldGrid{rows=4,cols=8,aspect=16.0/9,vertices=true,u=new[]{.1,.9,.9,.1},v=new[]{.1,.1,.9,.9}};
+        var c00=rect.At(0,0);var c73=rect.At(7,3);var edge=rect.Boundary();
+        Test(Math.Abs(c00.X-.15)<1e-4&&Math.Abs(c00.Y-.2)<1e-4&&Math.Abs(c73.X-.85)<1e-4&&Math.Abs(c73.Y-.8)<1e-4,
+            "vertex mode cell centres divide outer quad by rows x cols");
+        Test(Math.Abs(edge[0].X-.1)<1e-4&&Math.Abs(edge[0].Y-.1)<1e-4&&Math.Abs(edge[1].X-.9)<1e-4&&Math.Abs(edge[1].Y-.1)<1e-4&&
+            Math.Abs(edge[2].X-.9)<1e-4&&Math.Abs(edge[2].Y-.9)<1e-4&&Math.Abs(edge[3].X-.1)<1e-4&&Math.Abs(edge[3].Y-.9)<1e-4,
+            "vertex boundary returns outer quad corners");
+        int vr,vc;bool inside=rect.Lookup(new Placement{x=.1001,y=.1001},out vr,out vc)&&vr==1&&vc==1&&
+            rect.Lookup(new Placement{x=.9,y=.5},out vr,out vc)&&vr==3&&vc==8&&
+            rect.Lookup(new Placement{x=.1,y=.5},out vr,out vc)&&vr==3&&vc==1&&
+            rect.Lookup(new Placement{x=.5,y=.1},out vr,out vc)&&vr==1&&vc==5;
+        bool outside=rect.Lookup(new Placement{x=.06,y=.5},out vr,out vc)||
+            rect.Lookup(new Placement{x=.5,y=.06},out vr,out vc)||
+            rect.Lookup(new Placement{x=.94,y=.5},out vr,out vc)||
+            rect.Lookup(new Placement{x=.5,y=.94},out vr,out vc)||
+            vg.Lookup(new Placement{x=.1,y=.9},out vr,out vc)||vg.Lookup(new Placement{x=.5,y=.05},out vr,out vc);
+        Test(inside&&!outside&&!grid.vertices,"vertex mode accepts boundary points and strictly rejects exterior points");
         var run=new RunFile{grid=grid};run.Add(a);run.Add(a.Clone());
         Test(run.events.Count==1,"one drop coalesces a duplicate");
         var b2=a.Clone();b2.placement.Mark(.8,.65);run.Add(b2);

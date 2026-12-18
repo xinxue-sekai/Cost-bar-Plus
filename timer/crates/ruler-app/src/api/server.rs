@@ -3,19 +3,21 @@ use std::{
     io::Write,
     net::{TcpListener, TcpStream},
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::Sender,
-        Arc,
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
 use serde_json::Value;
-use tungstenite::{accept, error::Error as WebSocketError, protocol::WebSocket, Message};
+use tungstenite::{Message, accept, error::Error as WebSocketError, protocol::WebSocket};
 
 use super::response::{error_response, handle_client_text, snapshot_json};
 use crate::{commands::UiCommand, worker::SharedAppState};
+
+const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) fn spawn_api_thread(
     bind_address: String,
@@ -64,6 +66,14 @@ fn run_api_server(
             Ok((mut stream, peer_addr)) => {
                 if let Err(error) = stream.set_nonblocking(false) {
                     log::debug!("failed to configure local API client {peer_addr}: {error}");
+                    continue;
+                }
+                if let Err(error) = stream.set_read_timeout(Some(HANDSHAKE_IO_TIMEOUT)) {
+                    log::debug!("failed to set local API read timeout {peer_addr}: {error}");
+                    continue;
+                }
+                if let Err(error) = stream.set_write_timeout(Some(HANDSHAKE_IO_TIMEOUT)) {
+                    log::debug!("failed to set local API write timeout {peer_addr}: {error}");
                     continue;
                 }
 
@@ -131,8 +141,12 @@ fn run_api_server(
 
 fn respond_with_snapshot(stream: &mut TcpStream, state: &SharedAppState) -> std::io::Result<()> {
     let json = snapshot_json(state).into_bytes();
+    let request = peek_request(stream)?;
+    let cors_header = allowed_cors_origin(&request)
+        .map(|origin| format!("Access-Control-Allow-Origin: {origin}\r\n"))
+        .unwrap_or_default();
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{cors_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         json.len()
     );
 
@@ -141,6 +155,56 @@ fn respond_with_snapshot(stream: &mut TcpStream, state: &SharedAppState) -> std:
     stream.flush()?;
 
     Ok(())
+}
+
+fn peek_request(stream: &mut TcpStream) -> std::io::Result<String> {
+    let mut buffer = [0_u8; 2048];
+    let bytes_read = stream.peek(&mut buffer)?;
+    Ok(String::from_utf8_lossy(&buffer[..bytes_read]).into_owned())
+}
+
+fn allowed_cors_origin(request: &str) -> Option<&str> {
+    let origin = request.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("origin")
+            .then(|| value.trim())
+    })?;
+    is_local_origin(origin).then_some(origin)
+}
+
+fn is_local_origin(origin: &str) -> bool {
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('/') || rest.contains('@') {
+        return false;
+    }
+    if let Some(bracketed) = rest.strip_prefix('[') {
+        let Some((host, remainder)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if !host.eq_ignore_ascii_case("::1") {
+            return false;
+        }
+        return remainder.is_empty() || remainder.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    let (host, port) = match rest.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (rest, None),
+    };
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" {
+        port.map_or(true, is_valid_port)
+    } else {
+        false
+    }
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,10 +221,26 @@ fn classify_connection(stream: &mut TcpStream) -> std::io::Result<ConnectionKind
         .lines()
         .any(|line| line.eq_ignore_ascii_case("Upgrade: websocket"))
     {
+        if !websocket_origin_allowed(&request) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "websocket origin is not allowed",
+            ));
+        }
         Ok(ConnectionKind::WebSocket)
     } else {
         Ok(ConnectionKind::HttpSnapshot)
     }
+}
+
+fn websocket_origin_allowed(request: &str) -> bool {
+    let origin = request.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("origin")
+            .then(|| value.trim())
+    });
+    origin.is_none_or(|value| value.eq_ignore_ascii_case("null") || is_local_origin(value))
 }
 
 fn process_websocket_clients(
@@ -239,4 +319,54 @@ fn remember_payload(recent_payloads: &mut VecDeque<String>, payload: String) {
         recent_payloads.pop_front();
     }
     recent_payloads.push_back(payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allowed_cors_origin, websocket_origin_allowed};
+
+    #[test]
+    fn cors_only_reflects_loopback_origins() {
+        assert_eq!(
+            allowed_cors_origin("GET / HTTP/1.1\r\nOrigin: http://localhost:3000\r\n"),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            allowed_cors_origin("GET / HTTP/1.1\r\nOrigin: http://127.0.0.1:5173\r\n"),
+            Some("http://127.0.0.1:5173")
+        );
+        assert_eq!(
+            allowed_cors_origin("GET / HTTP/1.1\r\nOrigin: https://[::1]:8080\r\n"),
+            Some("https://[::1]:8080")
+        );
+        assert_eq!(
+            allowed_cors_origin("GET / HTTP/1.1\r\nOrigin: https://evil.example\r\n"),
+            None
+        );
+        assert_eq!(
+            allowed_cors_origin("GET / HTTP/1.1\r\nOrigin: http://localhost.evil.example\r\n"),
+            None
+        );
+        assert_eq!(
+            allowed_cors_origin("GET / HTTP/1.1\r\nOrigin: null\r\n"),
+            None
+        );
+        assert_eq!(allowed_cors_origin("GET / HTTP/1.1\r\n"), None);
+    }
+
+    #[test]
+    fn websocket_origin_allows_obs_local_file_and_loopback_only() {
+        assert!(websocket_origin_allowed(
+            "GET / HTTP/1.1\r\nUpgrade: websocket\r\n"
+        ));
+        assert!(websocket_origin_allowed(
+            "GET / HTTP/1.1\r\nUpgrade: websocket\r\nOrigin: null\r\n"
+        ));
+        assert!(websocket_origin_allowed(
+            "GET / HTTP/1.1\r\nUpgrade: websocket\r\nOrigin: http://localhost:3000\r\n"
+        ));
+        assert!(!websocket_origin_allowed(
+            "GET / HTTP/1.1\r\nUpgrade: websocket\r\nOrigin: https://evil.example\r\n"
+        ));
+    }
 }

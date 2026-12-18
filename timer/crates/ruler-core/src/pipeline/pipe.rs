@@ -61,12 +61,12 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Threading::INFINITE;
+use windows::core::PCWSTR;
 
 use super::cursor::ConsumerPolicy;
-use super::frame::{pixel_format_from_tag, pixel_format_tag, Frame, FrameId};
+use super::frame::{Frame, FrameId, pixel_format_from_tag, pixel_format_tag};
 
 // ---------------------------------------------------------------------------
 // Raw FFI for the named-pipe and file I/O APIs. The `windows` crate's
@@ -149,9 +149,18 @@ pub mod protocol {
     pub const ACK_MAGIC: [u8; 4] = *b"RACK";
     pub const NO_FRAME_MAGIC: [u8; 4] = *b"RNON";
     pub const ERROR_MAGIC: [u8; 4] = *b"RERR";
+    /// Internal heartbeat sent to InOrder consumers while no frame is ready.
+    pub const WAIT_MAGIC: [u8; 4] = *b"RWT1";
 
     pub const POLICY_IN_ORDER: u8 = 0;
     pub const POLICY_SKIP_TO_LATEST: u8 = 1;
+    pub const POLICY_IN_ORDER_CANCELLABLE: u8 = 2;
+}
+
+/// Result of a bounded wait for an InOrder frame.
+pub enum FrameWait {
+    Frame(Frame),
+    Timeout,
 }
 
 /// Errors that can occur on the pipe transport.
@@ -437,6 +446,7 @@ fn read_subscribe(pipe: &mut PipeHandle) -> Result<(ConsumerPolicy, FrameId), Pi
     let policy = match policy_byte[0] {
         protocol::POLICY_IN_ORDER => ConsumerPolicy::InOrder,
         protocol::POLICY_SKIP_TO_LATEST => ConsumerPolicy::SkipToLatest,
+        protocol::POLICY_IN_ORDER_CANCELLABLE => ConsumerPolicy::InOrderCancellable,
         other => return Err(PipeError::Protocol(format!("unknown policy byte: {other}"))),
     };
     let start_frame_id = read_u64_le(pipe)?;
@@ -456,6 +466,11 @@ pub fn write_frame(pipe: &mut PipeHandle, frame: &Frame) -> io::Result<()> {
     write_u64_le(pipe, frame.data.len() as u64)?;
     pipe.write_all(frame.data.as_slice())?;
     Ok(())
+}
+
+/// Write an InOrder heartbeat indicating there is no frame available yet.
+pub fn write_wait(pipe: &mut PipeHandle) -> io::Result<()> {
+    pipe.write_all(&protocol::WAIT_MAGIC)
 }
 
 /// Write a "no new frame" packet (SkipToLatest only, used during shutdown).
@@ -567,6 +582,7 @@ impl ConsumerPipe {
         let policy_byte = match policy {
             ConsumerPolicy::InOrder => protocol::POLICY_IN_ORDER,
             ConsumerPolicy::SkipToLatest => protocol::POLICY_SKIP_TO_LATEST,
+            ConsumerPolicy::InOrderCancellable => protocol::POLICY_IN_ORDER_CANCELLABLE,
         };
         pipe.write_all(&[policy_byte])?;
         write_u64_le(&mut pipe, start_frame_id)?;
@@ -587,11 +603,39 @@ impl ConsumerPipe {
 
     /// Receive the next frame from the pipeline.
     ///
-    /// For `InOrder` consumers this blocks until the next frame is pushed by
-    /// the server. For `SkipToLatest` consumers this sends a `RPUL` request
-    /// and blocks until the server responds with a frame (the server blocks
-    /// internally until a frame newer than the consumer's cursor exists).
+    /// For `InOrder` consumers this blocks until the next frame is pushed. For
+    /// `SkipToLatest` consumers this sends a `RPUL` request and blocks until a
+    /// frame newer than the consumer's cursor exists.
     pub fn recv_frame(&mut self) -> Result<Frame, PipeError> {
+        loop {
+            match self.recv_frame_once()? {
+                FrameWait::Frame(frame) => return Ok(frame),
+                FrameWait::Timeout => continue,
+            }
+        }
+    }
+
+    /// Receive an InOrder frame, returning after `timeout` if no frame arrives.
+    /// The server sends periodic wait heartbeats, allowing callers such as the
+    /// calibration collector to observe cancellation while the capture stream
+    /// is temporarily idle.
+    pub fn recv_frame_timeout(&mut self, timeout: Duration) -> Result<FrameWait, PipeError> {
+        if self.policy != ConsumerPolicy::InOrderCancellable {
+            return Err(PipeError::Protocol(
+                "timed frame receive requires an InOrder consumer".to_string(),
+            ));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.recv_frame_once()? {
+                FrameWait::Frame(frame) => return Ok(FrameWait::Frame(frame)),
+                FrameWait::Timeout if Instant::now() >= deadline => return Ok(FrameWait::Timeout),
+                FrameWait::Timeout => {}
+            }
+        }
+    }
+
+    fn recv_frame_once(&mut self) -> Result<FrameWait, PipeError> {
         if self.policy == ConsumerPolicy::SkipToLatest {
             self.handle.write_all(&protocol::PULL_MAGIC)?;
         }
@@ -610,7 +654,7 @@ impl ConsumerPipe {
                 })?;
                 let mut data = vec![0u8; data_len];
                 self.handle.read_exact(&mut data)?;
-                Ok(Frame {
+                Ok(FrameWait::Frame(Frame {
                     id,
                     width,
                     height,
@@ -618,14 +662,10 @@ impl ConsumerPipe {
                     capture_duration_us,
                     capture_timestamp_ns,
                     data: std::sync::Arc::new(data),
-                })
+                }))
             }
-            b"RNON" => {
-                // For SkipToLatest, the server only sends RFM1 (it blocks
-                // until a frame is available). RNON is only used during
-                // shutdown — treat it as shutdown.
-                Err(PipeError::Shutdown)
-            }
+            b"RWT1" if self.policy == ConsumerPolicy::InOrderCancellable => Ok(FrameWait::Timeout),
+            b"RNON" => Err(PipeError::Shutdown),
             b"RERR" => {
                 let len = read_u16_le(&mut self.handle)? as usize;
                 let msg = read_exact(&mut self.handle, len)?;
@@ -633,7 +673,7 @@ impl ConsumerPipe {
                 Err(PipeError::Server(msg))
             }
             other => Err(PipeError::Protocol(format!(
-                "expected RFM1/RNON/RERR, got {:?}",
+                "expected RFM1/RWT1/RNON/RERR, got {:?}",
                 other
             ))),
         }

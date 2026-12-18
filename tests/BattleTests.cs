@@ -109,6 +109,20 @@ class BattleTests {
             Must(reloaded.events.Count==227&&reloaded.events.Last().placement.x==.22&&reloaded.result=="loss"&&
                 reloaded.omitted_images>0&&reloaded.omitted_images<20&&new FileInfo(file).Length<=32000000,
                 "oversized photos: preserve all actions, placements and outcome, "+reloaded.omitted_images+" images omitted");
+            string future=Path.Combine(root,"future.json");
+            string futureJson="{\"format_version\":3,\"events\":[]}";
+            File.WriteAllText(future,futureJson);
+            bool rejected=false;
+            try{RunFile.Load(future);}catch(InvalidDataException ex){rejected=ex.Message.Contains("更新版本");}
+            Must(rejected&&File.ReadAllText(future)==futureJson,"newer format rejected with upgrade message and file untouched");
+            var unsupported=new RunFile{format_version=3};
+            bool saveRejected=false;
+            try{unsupported.Save(future);}catch(InvalidDataException ex){saveRejected=ex.Message.Contains("更新版本");}
+            Must(saveRejected&&File.ReadAllText(future)==futureJson&&unsupported.format_version==3,"newer format cannot be overwritten by save");
+            string legacy=Path.Combine(root,"legacy.json");
+            File.WriteAllText(legacy,"{\"format_version\":1,\"events\":[{\"id\":1,\"elapsed_frames\":10,\"logical_frame\":10,\"total_frames_in_cycle\":30,\"operator\":\"测试\",\"action\":\"skill\",\"source\":\"原版\",\"detail\":\"\",\"review\":false}]}");
+            var v1=RunFile.Load(legacy);
+            Must(v1.format_version==1&&v1.events.Count==1&&v1.events[0].@operator=="测试"&&v1.events[0].action=="skill","version 1 records remain readable");
         }finally{Directory.Delete(root,true);}
     }
     static int Main(string[] args){

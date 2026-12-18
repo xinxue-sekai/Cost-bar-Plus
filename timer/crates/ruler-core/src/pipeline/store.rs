@@ -12,7 +12,7 @@
 //! and the per-consumer sender threads (one `reload_spilled` per slow
 //! consumer). All other operations are reads under the lock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -73,6 +73,7 @@ pub struct FrameStoreInner {
     total_in_memory_bytes: usize,
     spill_config: SpillConfig,
     spill_counter: u64,
+    spilling: HashSet<FrameId>,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +108,7 @@ impl FrameStore {
                 total_in_memory_bytes: 0,
                 spill_config,
                 spill_counter: 0,
+                spilling: HashSet::new(),
             }),
         })
     }
@@ -129,20 +131,23 @@ impl FrameStore {
     /// Fetch a frame by id. If the frame has been spilled to disk, it is
     /// reloaded into memory (and stays in memory until the next spill cycle).
     pub fn get(&self, id: FrameId) -> Result<Frame, StoreError> {
-        let needs_reload = {
-            let inner = self.inner.lock().expect("frame store poisoned");
-            matches!(inner.slots.get(&id), Some(FrameSlot::Spilled(_)))
-        };
-        if needs_reload {
+        loop {
+            let (frame, needs_reload) = {
+                let inner = self.inner.lock().expect("frame store poisoned");
+                match inner.slots.get(&id) {
+                    Some(FrameSlot::InMemory(frame)) => (Some(frame.clone()), false),
+                    Some(FrameSlot::Spilled(_)) => (None, true),
+                    None => return Err(StoreError::NotFound(id)),
+                }
+            };
+            if let Some(frame) = frame {
+                // A concurrent spill may finish after we cloned the in-memory
+                // slot but before this return. That is safe: the owned Arc keeps
+                // the pixels alive for this consumer.
+                return Ok(frame);
+            }
+            debug_assert!(needs_reload);
             self.reload_spilled(id)?;
-        }
-        let inner = self.inner.lock().expect("frame store poisoned");
-        match inner.slots.get(&id) {
-            Some(FrameSlot::InMemory(f)) => Ok(f.clone()),
-            Some(FrameSlot::Spilled(_)) => Err(StoreError::ReloadIo(format!(
-                "frame {id} still spilled after reload attempt"
-            ))),
-            None => Err(StoreError::NotFound(id)),
         }
     }
 
@@ -205,56 +210,79 @@ impl FrameStore {
     }
 
     fn spill_one(&self, id: FrameId) -> Result<(), StoreError> {
-        let frame = {
+        self.spill_one_with(id, |path, data| std::fs::write(path, data))
+    }
+
+    fn spill_one_with<F>(&self, id: FrameId, write: F) -> Result<(), StoreError>
+    where
+        F: FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
+    {
+        let (frame, spilled) = {
             let mut inner = self.inner.lock().expect("frame store poisoned");
-            match inner.slots.remove(&id) {
-                Some(FrameSlot::InMemory(f)) => {
-                    inner.total_in_memory_bytes = inner
-                        .total_in_memory_bytes
-                        .saturating_sub(f.approx_heap_bytes());
-                    f
-                }
-                Some(FrameSlot::Spilled(sp)) => {
-                    // Already spilled — put it back and return.
-                    inner.slots.insert(id, FrameSlot::Spilled(sp));
+            if !inner.spilling.insert(id) {
+                return Ok(());
+            }
+            let frame = match inner.slots.get(&id) {
+                Some(FrameSlot::InMemory(frame)) => frame.clone(),
+                Some(FrameSlot::Spilled(_)) | None => {
+                    inner.spilling.remove(&id);
                     return Ok(());
                 }
-                None => return Ok(()),
-            }
+            };
+            inner.spill_counter += 1;
+            let spill_path = inner
+                .spill_config
+                .spill_dir
+                .join(format!("frame_{id:020}.bin"));
+            let spilled = SpilledFrame {
+                id: frame.id,
+                width: frame.width,
+                height: frame.height,
+                format: frame.format,
+                capture_duration_us: frame.capture_duration_us,
+                capture_timestamp_ns: frame.capture_timestamp_ns,
+                spill_path,
+            };
+            (frame, spilled)
         };
 
-        let mut inner = self.inner.lock().expect("frame store poisoned");
-        inner.spill_counter += 1;
-        let spill_path = inner
-            .spill_config
-            .spill_dir
-            .join(format!("frame_{id:020}.bin"));
-        let spilled = SpilledFrame {
-            id: frame.id,
-            width: frame.width,
-            height: frame.height,
-            format: frame.format,
-            capture_duration_us: frame.capture_duration_us,
-            capture_timestamp_ns: frame.capture_timestamp_ns,
-            spill_path: spill_path.clone(),
-        };
-        drop(inner);
+        self.write_spill_with(id, &frame, &spilled, write)
+    }
 
-        // Disk write happens outside the lock to avoid blocking other consumers.
-        // The slot is marked as Spilled only after the write succeeds; if the
-        // write fails, we re-insert the InMemory slot and propagate the error.
-        match std::fs::write(&spill_path, frame.data.as_slice()) {
+    fn write_spill_with<F>(
+        &self,
+        id: FrameId,
+        frame: &Frame,
+        spilled: &SpilledFrame,
+        write: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
+    {
+        // Keep the in-memory slot visible while I/O is in progress. Consumers
+        // can continue to clone the frame, and release_before can safely drop
+        // it. The slot changes to Spilled only after the write succeeds.
+        match write(&spilled.spill_path, frame.data.as_slice()) {
             Ok(()) => {
                 let mut inner = self.inner.lock().expect("frame store poisoned");
-                inner.slots.insert(id, FrameSlot::Spilled(spilled));
+                inner.spilling.remove(&id);
+                match inner.slots.get(&id) {
+                    Some(FrameSlot::InMemory(current)) if current.id == frame.id => {
+                        inner.total_in_memory_bytes = inner
+                            .total_in_memory_bytes
+                            .saturating_sub(current.approx_heap_bytes());
+                        inner.slots.insert(id, FrameSlot::Spilled(spilled.clone()));
+                    }
+                    Some(FrameSlot::Spilled(_)) | Some(FrameSlot::InMemory(_)) | None => {
+                        // The frame was released or replaced while writing.
+                        let _ = std::fs::remove_file(&spilled.spill_path);
+                    }
+                }
                 Ok(())
             }
             Err(error) => {
                 let mut inner = self.inner.lock().expect("frame store poisoned");
-                inner.total_in_memory_bytes = inner
-                    .total_in_memory_bytes
-                    .saturating_add(frame.approx_heap_bytes());
-                inner.slots.insert(id, FrameSlot::InMemory(frame));
+                inner.spilling.remove(&id);
                 Err(StoreError::SpillIo(error.to_string()))
             }
         }
@@ -269,14 +297,21 @@ impl FrameStore {
             }
         };
 
+        let spill_path = spilled.spill_path.clone();
         let frame = spilled
             .reload()
             .map_err(|e| StoreError::ReloadIo(e.to_string()))?;
         let heap = frame.approx_heap_bytes();
 
         let mut inner = self.inner.lock().expect("frame store poisoned");
-        inner.total_in_memory_bytes = inner.total_in_memory_bytes.saturating_add(heap);
-        inner.slots.insert(id, FrameSlot::InMemory(frame));
+        match inner.slots.get(&id) {
+            Some(FrameSlot::Spilled(current)) if current.spill_path == spill_path => {
+                inner.total_in_memory_bytes = inner.total_in_memory_bytes.saturating_add(heap);
+                inner.slots.insert(id, FrameSlot::InMemory(frame));
+            }
+            // Another consumer already reloaded it, or release_before removed it.
+            Some(FrameSlot::InMemory(_)) | Some(FrameSlot::Spilled(_)) | None => {}
+        }
         Ok(())
     }
 
@@ -309,5 +344,115 @@ impl FrameStore {
             .keys()
             .next()
             .copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameSlot, FrameStore, SpillConfig};
+    use crate::analysis::scanner::PixelFormat;
+    use crate::pipeline::frame::Frame;
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn temp_dir() -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("ruler_frame_store_{stamp}"))
+    }
+
+    fn frame(id: u64) -> Frame {
+        Frame {
+            id,
+            width: 2,
+            height: 2,
+            format: PixelFormat::Rgba,
+            capture_duration_us: 10,
+            capture_timestamp_ns: 20,
+            data: Arc::new(vec![id as u8; 16]),
+        }
+    }
+
+    #[test]
+    fn consumer_can_read_frame_while_spill_write_is_in_flight() {
+        let spill_dir = temp_dir();
+        let store = Arc::new(
+            FrameStore::new(SpillConfig {
+                spill_dir: spill_dir.clone(),
+                max_in_memory_bytes: 0,
+            })
+            .unwrap(),
+        );
+        store.push(frame(7));
+
+        let writing = Arc::new(Barrier::new(2));
+        let finish_write = Arc::new(Barrier::new(2));
+        let writer_store = Arc::clone(&store);
+        let writer_writing = Arc::clone(&writing);
+        let writer_finish = Arc::clone(&finish_write);
+        let writer = thread::spawn(move || {
+            writer_store.spill_one_with(7, |path, bytes| {
+                writer_writing.wait();
+                writer_finish.wait();
+                std::fs::write(path, bytes)
+            })
+        });
+
+        writing.wait();
+        let during_spill = store.get(7).expect("frame remains readable in memory");
+        assert_eq!(during_spill.data.as_slice(), &[7; 16]);
+        finish_write.wait();
+        writer.join().unwrap().unwrap();
+
+        let spilled = store.get(7).expect("completed spill can reload");
+        assert_eq!(spilled.data.as_slice(), &[7; 16]);
+        assert!(matches!(
+            store.inner.lock().unwrap().slots.get(&7),
+            Some(FrameSlot::InMemory(_))
+        ));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(spill_dir);
+    }
+
+    #[test]
+    fn release_while_spilling_discards_the_completed_spill_file() {
+        let spill_dir = temp_dir();
+        let store = Arc::new(
+            FrameStore::new(SpillConfig {
+                spill_dir: spill_dir.clone(),
+                max_in_memory_bytes: 0,
+            })
+            .unwrap(),
+        );
+        store.push(frame(9));
+
+        let writing = Arc::new(Barrier::new(2));
+        let finish_write = Arc::new(Barrier::new(2));
+        let writer_store = Arc::clone(&store);
+        let writer_writing = Arc::clone(&writing);
+        let writer_finish = Arc::clone(&finish_write);
+        let writer = thread::spawn(move || {
+            writer_store.spill_one_with(9, |path, bytes| {
+                writer_writing.wait();
+                writer_finish.wait();
+                std::fs::write(path, bytes)
+            })
+        });
+
+        writing.wait();
+        store.release_before(9);
+        finish_write.wait();
+        writer.join().unwrap().unwrap();
+        assert!(store.get(9).is_err());
+        assert!(!spill_dir.join("frame_00000000000000000009.bin").exists());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(spill_dir);
     }
 }

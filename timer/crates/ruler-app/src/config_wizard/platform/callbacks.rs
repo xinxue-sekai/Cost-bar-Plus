@@ -8,24 +8,24 @@ use std::rc::Rc;
 use ruler_core::RulerConfig;
 use slint::ComponentHandle;
 use windows::{
-    core::{PCWSTR, PWSTR},
     Win32::{
         System::Com::{
-            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_APARTMENTTHREADED,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
         },
         UI::{
             Shell::{
-                Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, IShellItem,
-                FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+                Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+                FileOpenDialog, IFileOpenDialog, IShellItem, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::GetForegroundWindow,
         },
     },
+    core::{PCWSTR, PWSTR},
 };
 
-use super::probe::{re_resolve_adb, refresh_candidates};
 use super::WizardCore;
+use super::probe::{re_resolve_adb, refresh_candidates};
 use crate::{i18n::I18n, slint_win::wide, ui::Wizard};
 
 pub(super) fn populate_captions(
@@ -50,11 +50,7 @@ pub(super) fn populate_captions(
     wizard.set_cap_telemetry(i18n.tr("config.selector.telemetry").into());
     wizard.set_cap_telemetry_hint(i18n.tr("config.selector.telemetry_hint").into());
     wizard.set_auto_checked(false);
-    wizard.set_telemetry_checked(
-        previous_config
-            .and_then(|config| config.telemetry_enabled)
-            .unwrap_or(true),
-    );
+    wizard.set_telemetry_checked(telemetry_checked_for(previous_config));
 
     // adb-unavailable banner text. The flag itself is updated in
     // `sync_to_slint` based on `ruler_core::capture::adb_resolver::adb_available()`.
@@ -145,6 +141,14 @@ pub(super) fn populate_captions(
             .unwrap_or_default()
             .into(),
     );
+}
+
+/// Telemetry is strictly opt-in: only an explicit `Some(true)` in the previous
+/// config enables it; missing/corrupt config and unset fields default to off.
+fn telemetry_checked_for(previous_config: Option<&RulerConfig>) -> bool {
+    previous_config
+        .and_then(|config| config.telemetry_enabled)
+        .unwrap_or(false)
 }
 
 /// Map a previous config's capture type onto the manual dropdown index
@@ -540,6 +544,21 @@ mod tests {
             record_csv: false,
             trace_logging: false,
         }
+    }
+
+    #[test]
+    fn telemetry_defaults_off_unless_explicitly_enabled() {
+        assert!(!telemetry_checked_for(None));
+
+        let mut cfg: RulerConfig =
+            serde_json::from_str(r#"{"type":"replay"}"#).expect("minimal config");
+        assert!(!telemetry_checked_for(Some(&cfg)));
+
+        cfg.telemetry_enabled = Some(false);
+        assert!(!telemetry_checked_for(Some(&cfg)));
+
+        cfg.telemetry_enabled = Some(true);
+        assert!(telemetry_checked_for(Some(&cfg)));
     }
 
     #[test]

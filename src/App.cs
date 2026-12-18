@@ -57,62 +57,129 @@ static class Style {
     }
     public static Button Btn(Control parent,string txt,int x,int y,int w,int h,Action click,bool main=false){
         var b=new SoftButton{Primary=main,Text=txt,Bounds=new Rectangle(x,y,w,h),BackColor=main?Accent:Color.White,ForeColor=main?Color.White:Ink,
-            FlatStyle=FlatStyle.Flat,Font=F(14,true),Cursor=Cursors.Hand,UseVisualStyleBackColor=false};
+            FlatStyle=FlatStyle.Flat,Font=F(15,true),Cursor=Cursors.Hand,UseVisualStyleBackColor=false};
         b.FlatAppearance.BorderSize=main?0:1;b.FlatAppearance.BorderColor=Color.FromArgb(202,213,226);
         b.Click+=delegate{click();};parent.Controls.Add(b);return b;
     }
 }
 sealed class EditBox : Form {
     TextBox who;NumericUpDown at,rowNum,colNum;ComboBox kind,dir;Label stamp,coords;
+    Label whoLabel,kindLabel,framesLabel,detail,mapTitle,dirLabel,cellLabel,rowLabel,colLabel,cellHint,mapNote;
+    Button accept,cancel,clear,removePhoto;
     Entry row;Placement pos;FieldGrid grid;MapView map;Panel layout;
-    bool resetting;
+    bool resetting,deployed=true;int deployHeight=580;
     public EditBox(Entry e,FieldGrid field){
         row=e;grid=field;pos=e.placement==null?new Placement{aspect=field==null?16.0/9:field.aspect}:e.placement.Copy();
-        Text="核对操作";StartPosition=FormStartPosition.CenterParent;Font=Style.F(14);
-        ClientSize=new Size(716,496);BackColor=Color.White;FormBorderStyle=FormBorderStyle.FixedDialog;
-        AutoScaleMode=AutoScaleMode.None;MinimizeBox=MaximizeBox=false;
-        Style.Text(this,"干员 / 召唤物 / 道具",22,10,270,26,14,Style.Sub,true);
-        who=new TextBox{Text=e.@operator=="待识别"?"":e.@operator,Bounds=new Rectangle(22,40,251,28),MaxLength=32};Controls.Add(who);
-        Style.Text(this,"操作",292,10,160,26,14,Style.Sub,true);
-        kind=new ComboBox{Bounds=new Rectangle(292,39,146,29),DropDownStyle=ComboBoxStyle.DropDownList};
+        Text="核对操作";StartPosition=FormStartPosition.CenterParent;Font=Style.F(15);
+        ClientSize=new Size(820,580);BackColor=Color.White;
+        AutoScaleMode=AutoScaleMode.Dpi;FormBorderStyle=FormBorderStyle.Sizable;MinimizeBox=MaximizeBox=true;
+        MinimumSize=new Size(800,590);
+        whoLabel=Style.Text(this,"干员 / 召唤物 / 道具",24,10,248,28,15,Style.Sub,true);
+        who=new TextBox{Text=e.@operator=="待识别"?"":e.@operator,Bounds=new Rectangle(24,40,248,32),MaxLength=32,Font=Style.F(16)};Controls.Add(who);
+        kindLabel=Style.Text(this,"操作",292,10,152,28,15,Style.Sub,true);
+        kind=new ComboBox{Bounds=new Rectangle(292,40,152,32),DropDownStyle=ComboBoxStyle.DropDownList,Font=Style.F(15)};
         kind.Items.AddRange(new object[]{"部署干员","开技能","关技能","蓄力 / 充能","撤退","部署召唤物","放置道具"});
         kind.SelectedIndex=e.action=="deploy"?(e.kind=="summon"?5:e.kind=="item"?6:0):e.action=="retreat"?4:e.action=="stop_skill"?2:e.charged?3:1;Controls.Add(kind);
-        Style.Text(this,"累计帧",458,10,110,26,14,Style.Sub,true);
-        at=new NumericUpDown{Bounds=new Rectangle(458,39,105,29),Minimum=0,Maximum=9999999,Value=e.elapsed_frames};Controls.Add(at);
-        stamp=Style.Text(this,Clock.Show(e.elapsed_frames),577,39,125,27,16,Style.Accent,true);
-        stamp.Font=Typeface.Get(21,false,true);at.Font=Typeface.Get(17,false,true);
+        framesLabel=Style.Text(this,"累计帧",476,10,112,28,15,Style.Sub,true);
+        at=new NumericUpDown{Bounds=new Rectangle(476,40,112,32),Minimum=0,Maximum=9999999,Value=e.elapsed_frames};Controls.Add(at);
+        stamp=Style.Text(this,Clock.Show(e.elapsed_frames),596,38,140,34,23,Style.Accent,true);
+        stamp.Font=Typeface.Get(23,false,true);at.Font=Typeface.Get(18,false,true);
         at.ValueChanged+=delegate{stamp.Text=Clock.Show((int)at.Value);};
-        layout=new Panel{Bounds=new Rectangle(0,81,716,347),BackColor=Style.Tint};Controls.Add(layout);
-        Style.Text(layout,"部署落点",22,5,160,33,16,Style.Ink,true);
-        coords=Style.Text(layout,"",168,5,315,33,14,Style.Accent,true);coords.TextAlign=ContentAlignment.MiddleRight;
-        map=new MapView(layout,22,42,462,256){Cursor=Cursors.Cross};
+        layout=new Panel{Bounds=new Rectangle(0,82,820,422),BackColor=Style.Tint};Controls.Add(layout);
+        mapTitle=Style.Text(layout,"部署落点",24,8,160,34,17,Style.Ink,true);
+        coords=Style.Text(layout,"",184,8,320,34,15,Style.Accent,true);coords.TextAlign=ContentAlignment.MiddleRight;
+        map=new MapView(layout,24,44,520,300){Cursor=Cursors.Cross};
         map.Bind(pos,null,"点击定位");map.Pick=delegate(double x,double y){pos.Mark(x,y);ResetNumbers();};
-        Style.Text(layout,"直接点图改落点。百分比从画面左上角起，依次为横向和纵向。",22,301,488,37,13,Style.Sub);
-        Style.Text(layout,"朝向",506,8,160,28,14,Style.Sub,true);
-        dir=new ComboBox{Bounds=new Rectangle(506,42,185,30),DropDownStyle=ComboBoxStyle.DropDownList};
+        mapNote=Style.Text(layout,"直接点图改落点。百分比从画面左上角起，依次为横向和纵向。",24,368,520,40,14,Style.Sub);
+        dirLabel=Style.Text(layout,"朝向",590,8,206,30,15,Style.Sub,true);
+        dir=new ComboBox{Bounds=new Rectangle(590,42,206,34),DropDownStyle=ComboBoxStyle.DropDownList,Font=Style.F(15)};
         dir.Items.AddRange(Placement.Names);dir.SelectedIndex=Math.Max(0,Array.IndexOf(Placement.Directions,pos.direction));layout.Controls.Add(dir);
         dir.SelectedIndexChanged+=delegate{pos.direction=Placement.Directions[dir.SelectedIndex];UpdateMap();};
-        Style.Text(layout,"手填格号（可选）",506,85,184,29,14,Style.Sub,true);
-        rowNum=Number(506,pos.row);colNum=Number(601,pos.column);
-        Style.Text(layout,"行",569,119,30,29,14,Style.Sub);Style.Text(layout,"列",664,119,30,29,14,Style.Sub);
-        Style.Text(layout,"左上角是 1 行 1 列。\n两项填 0 恢复自动定位。",505,151,193,55,13,Style.Sub);
+        cellLabel=Style.Text(layout,"手填格号（可选）",590,88,206,30,15,Style.Sub,true);
+        rowNum=Number(590,pos.row);colNum=Number(590,pos.column);
+        rowLabel=Style.Text(layout,"行",654,118,28,30,15,Style.Sub);colLabel=Style.Text(layout,"列",750,118,28,30,15,Style.Sub);
+        cellHint=Style.Text(layout,"左上角是 1 行 1 列。\n两项填 0 恢复自动定位。",590,156,206,58,14,Style.Sub);
         rowNum.ValueChanged+=delegate{Numbers();};colNum.ValueChanged+=delegate{Numbers();};
-        Style.Btn(layout,"清除落点",505,219,184,34,delegate{pos.Mark(-1,-1);ResetNumbers();});
-        Style.Btn(layout,"移除缩略图",505,262,184,34,delegate{pos.photo=null;map.Bind(null,null,"");map.Bind(pos,null,"点击定位");UpdateMap();});
-        Style.Text(this,e.detail??"",22,433,437,52,13,Style.Sub);
-        CancelButton=Style.Btn(this,"取消",467,443,95,37,()=>Close());
-        AcceptButton=Style.Btn(this,"确认记录",572,443,119,37,Accept,true);
-        kind.SelectedIndexChanged+=delegate{Adjust();};Adjust();UpdateMap();
+        clear=Style.Btn(layout,"清除落点",590,222,206,40,delegate{pos.Mark(-1,-1);ResetNumbers();});
+        removePhoto=Style.Btn(layout,"移除缩略图",590,268,206,40,delegate{pos.photo=null;map.Bind(null,null,"");map.Bind(pos,null,"点击定位");UpdateMap();});
+        detail=Style.Text(this,e.detail??"",24,510,514,56,14,Style.Sub);
+        cancel=Style.Btn(this,"取消",554,510,100,42,()=>Close());
+        accept=Style.Btn(this,"确认记录",666,510,130,42,Accept,true);
+        CancelButton=cancel;AcceptButton=accept;
+        Resize+=delegate{LayoutBox();};
+        kind.SelectedIndexChanged+=delegate{Adjust();};
+        LayoutBox();Adjust();UpdateMap();
     }
     NumericUpDown Number(int x,int n){
-        var a=new NumericUpDown{Minimum=0,Maximum=99,Value=n,Bounds=new Rectangle(x,120,61,27)};layout.Controls.Add(a);return a;
+        var a=new NumericUpDown{Minimum=0,Maximum=99,Value=n,Bounds=new Rectangle(x,120,62,34),Font=Style.F(15)};layout.Controls.Add(a);return a;
+    }
+    void LayoutBox(){
+        if(who==null||map==null||detail==null)return;
+        int w=ClientSize.Width,h=ClientSize.Height,margin=24,gap=20;
+        int stampW=140,framesW=112,kindW=152;
+        int stampX=Math.Max(margin,w-margin-stampW);
+        int framesX=stampX-gap-framesW;
+        int kindX=framesX-gap-kindW;
+        int whoW=Math.Max(220,kindX-gap-margin);
+        whoLabel.SetBounds(margin,10,whoW,28);
+        who.SetBounds(margin,40,whoW,32);
+        kindLabel.SetBounds(kindX,10,kindW,28);
+        kind.SetBounds(kindX,40,kindW,32);
+        framesLabel.SetBounds(framesX,10,framesW,28);
+        at.SetBounds(framesX,40,framesW,32);
+        stamp.SetBounds(stampX,38,stampW,34);
+        int btnH=42,bottom=18;
+        int btnY=Math.Max(80,h-bottom-btnH);
+        int acceptW=130,cancelW=100;
+        int acceptX=Math.Max(margin,w-margin-acceptW);
+        int cancelX=acceptX-12-cancelW;
+        accept.SetBounds(acceptX,btnY,acceptW,btnH);
+        cancel.SetBounds(cancelX,btnY,cancelW,btnH);
+        int detailY=Math.Max(76,btnY-10);
+        detail.SetBounds(margin,detailY,Math.Max(120,cancelX-gap-margin),56);
+        if(deployed){
+            int panelTop=82;
+            int panelH=Math.Max(220,btnY-16-panelTop);
+            layout.SetBounds(0,panelTop,w,panelH);
+            int rightW=206;
+            int rightX=Math.Max(margin+220,w-margin-rightW);
+            int mapLeft=margin,mapTop=44;
+            int mapW=Math.Max(160,rightX-20-mapLeft);
+            mapTitle.SetBounds(mapLeft,8,160,34);
+            coords.SetBounds(mapLeft+160,8,Math.Max(60,mapW-160),34);
+            int noteH=40;
+            int noteY=Math.Max(mapTop+120,panelH-12-noteH);
+            int mapH=Math.Max(120,noteY-8-mapTop);
+            map.SetBounds(mapLeft,mapTop,mapW,mapH);
+            mapNote.SetBounds(mapLeft,noteY,mapW,noteH);
+            dirLabel.SetBounds(rightX,8,rightW,30);
+            dir.SetBounds(rightX,42,rightW,34);
+            cellLabel.SetBounds(rightX,88,rightW,30);
+            rowNum.SetBounds(rightX,118,62,34);
+            rowLabel.SetBounds(rightX+64,118,28,30);
+            colNum.SetBounds(rightX+96,118,62,34);
+            colLabel.SetBounds(rightX+160,118,28,30);
+            cellHint.SetBounds(rightX,156,rightW,58);
+            clear.SetBounds(rightX,222,rightW,40);
+            removePhoto.SetBounds(rightX,268,rightW,40);
+        }
     }
     void Adjust(){
         bool deploy=kind.SelectedIndex==0||kind.SelectedIndex>=5;
-        layout.Visible=deploy;
-        int h=deploy?496:150;
-        foreach(Control c in Controls)if(c.Top>80&&c!=layout)c.Top+=h-ClientSize.Height;
-        ClientSize=new Size(716,h);
+        if(deployed==deploy){LayoutBox();return;}
+        deployed=deploy;
+        if(deploy){
+            MinimumSize=new Size(800,590);
+            layout.Visible=true;
+            if(WindowState==FormWindowState.Normal)
+                ClientSize=new Size(Math.Max(ClientSize.Width,820),Math.Max(deployHeight,560));
+        }else{
+            if(WindowState==FormWindowState.Normal)deployHeight=Math.Max(ClientSize.Height,560);
+            MinimumSize=new Size(800,240);
+            layout.Visible=false;
+            if(WindowState==FormWindowState.Normal)ClientSize=new Size(ClientSize.Width,176);
+        }
+        LayoutBox();
     }
     void ResetNumbers(){resetting=true;rowNum.Value=colNum.Value=0;resetting=false;UpdateMap();}
     void Numbers(){
@@ -184,12 +251,15 @@ sealed class Dashboard:Form {
     readonly System.Windows.Forms.Timer tick=new System.Windows.Forms.Timer{Interval=64};
     readonly bool layout;
     static readonly string folder=Path.Combine(Engine.Root,"增强记录"),referenceFile=Path.Combine(Engine.Root,"提示轴.json");
-    readonly List<KeyValuePair<string,RunFile>> pendingWrites=new List<KeyValuePair<string,RunFile>>();
+    readonly SerialSaveQueue<RunFile> saves=new SerialSaveQueue<RunFile>(delegate(string path,RunFile snapshot){snapshot.Save(path);});
+    readonly Dictionary<string,long> saveVersions=new Dictionary<string,long>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string,string> saveLabels=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+    string saveFailure="";
     RunFile run=new RunFile(),reference=new RunFile();
     RunFile pausedRun;string pausedDraft;int pausedGen=-1;
     readonly Queue<Engine.Notice> accepted=new Queue<Engine.Notice>();
     string draft="",note="每局独立保存，双击条目可修改。",refTitle="";
-    int generation=-1;bool editing,savingError;long retry;
+    int generation=-1;bool editing,savingError,waitingToClose,discardingSaves;
     Button locate;
     string lastSaved="";
     Label connection,mode,next,stats,footer,clock,refLabel;
@@ -201,6 +271,7 @@ sealed class Dashboard:Form {
     NotifyIcon tray;
     ToolStripMenuItem trayToggle;
     bool exiting;
+    readonly DashboardSaveClose saveClose=new DashboardSaveClose();
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
     static Icon TrayImage(bool on){
         using(var bitmap=new Bitmap(32,32))using(var g=Graphics.FromImage(bitmap)){
@@ -247,25 +318,35 @@ sealed class Dashboard:Form {
     readonly bool historyMode,quick;
     public Dashboard(bool test,bool history,bool auto){
         historyMode=history;quick=auto;
-        Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);layout=test;Text="明日方舟费用尺  ·  操作记录";Font=Style.F(14);BackColor=Color.White;
-        StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedSingle;
-        AutoScaleMode=AutoScaleMode.None;ClientSize=new Size(1000,633);MaximizeBox=false;
-        var head=new Panel{Bounds=new Rectangle(0,0,1000,72),BackColor=Style.Ink};Controls.Add(head);
-        Style.Text(head,"战斗记录",22,6,315,32,21,Color.White,true);
-        connection=Style.Text(head,"正在连接本机费用尺…",23,36,710,27,14,Color.FromArgb(192,213,231));
-        clock=Style.Text(head,"--:--:--",751,7,225,56,32,Color.FromArgb(130,228,216),true);
-        clock.TextAlign=ContentAlignment.MiddleRight;clock.Font=Typeface.Get(39,false,true);
-        var strip=new Panel{Bounds=new Rectangle(0,72,1000,127),BackColor=Style.Tint};Controls.Add(strip);
-        nextMap=new MapView(strip,23,12,183,103);
-        refLabel=Style.Text(strip,"下一步",225,9,475,25,13,Style.Sub,true);
-        next=Style.Text(strip,"还没有设置提示轴",223,34,510,43,21,Style.Ink,true);
-        nextPlace=Style.Text(strip,"",225,78,500,31,17,Style.Accent,true);
-        disable=Style.Btn(strip,"停用提示",744,42,107,40,DisableReference);
-        Style.Btn(strip,"悬浮模式",862,42,114,40,()=>Compact(),true);
-        toggle=Style.Btn(this,"开启记录",23,210,115,35,()=>SetRecording(!engine.Recording,true),true);
-        mode=Style.Text(this,"记录已关闭",152,209,260,36,14,Style.Accent,true);
-        keep=new CheckBox{Bounds=new Rectangle(426,210,151,35),Text="保存落点缩略图",ForeColor=Style.Sub,Font=Style.F(14),
-            Checked=layout||!File.Exists(Path.Combine(Engine.Root,"map-images.off"))};
+        Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);layout=test;Text="明日方舟费用尺  ·  操作记录";Font=Style.F(15);BackColor=Color.White;
+        StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.Sizable;
+        AutoScaleMode=AutoScaleMode.Dpi;ClientSize=new Size(1040,700);MaximizeBox=true;MinimizeBox=true;
+        MinimumSize=new Size(1000,720);
+        var head=new Panel{Bounds=new Rectangle(0,0,1040,76),BackColor=Style.Ink,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right};Controls.Add(head);
+        Style.Text(head,"战斗记录",22,8,315,34,22,Color.White,true);
+        connection=Style.Text(head,"正在连接本机费用尺…",23,40,732,29,15,Color.FromArgb(192,213,231));
+        connection.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
+        clock=Style.Text(head,"--:--:--",771,8,245,58,32,Color.FromArgb(130,228,216),true);
+        clock.TextAlign=ContentAlignment.MiddleRight;clock.Font=Typeface.Get(40,false,true);
+        clock.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        var strip=new Panel{Bounds=new Rectangle(0,76,1040,134),BackColor=Style.Tint,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right};Controls.Add(strip);
+        nextMap=new MapView(strip,23,11,200,112);
+        refLabel=Style.Text(strip,"下一步",240,8,506,24,14,Style.Sub,true);
+        refLabel.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
+        next=Style.Text(strip,"还没有设置提示轴",238,32,508,44,22,Style.Ink,true);
+        next.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
+        nextPlace=Style.Text(strip,"",240,76,506,34,17,Style.Accent,true);
+        nextPlace.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
+        disable=Style.Btn(strip,"停用提示",762,45,116,44,DisableReference);
+        disable.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        var compact=Style.Btn(strip,"悬浮模式",890,45,126,44,()=>Compact(),true);
+        compact.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        toggle=Style.Btn(this,"开启记录",23,218,128,42,()=>SetRecording(!engine.Recording,true),true);
+        toggle.Anchor=AnchorStyles.Top|AnchorStyles.Left;
+        mode=Style.Text(this,"记录已关闭",163,218,250,42,15,Style.Accent,true);
+        mode.Anchor=AnchorStyles.Top|AnchorStyles.Left;
+        keep=new CheckBox{Bounds=new Rectangle(426,220,160,38),Text="保存落点缩略图",ForeColor=Style.Sub,Font=Style.F(15),
+            Checked=layout||!File.Exists(Path.Combine(Engine.Root,"map-images.off")),Anchor=AnchorStyles.Top|AnchorStyles.Left};
         engine.KeepMap=keep.Checked;
         keep.CheckedChanged+=delegate{
             engine.KeepMap=keep.Checked;
@@ -275,49 +356,63 @@ sealed class Dashboard:Form {
             }catch{note="本次切换生效，但无法保存缩略图开关。";}
         };
         Controls.Add(keep);
-        stats=Style.Text(this,"",601,208,374,38,14,Style.Sub);stats.TextAlign=ContentAlignment.MiddleRight;
-        list=new DataGridView{Bounds=new Rectangle(23,255,692,240),AllowUserToAddRows=false,AllowUserToDeleteRows=false,
+        stats=Style.Text(this,"",676,218,340,42,15,Style.Sub);stats.TextAlign=ContentAlignment.MiddleRight;
+        stats.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        list=new DataGridView{Bounds=new Rectangle(23,276,732,264),AllowUserToAddRows=false,AllowUserToDeleteRows=false,
             AllowUserToResizeRows=false,AllowUserToResizeColumns=false,MultiSelect=false,ReadOnly=true,RowHeadersVisible=false,
             SelectionMode=DataGridViewSelectionMode.FullRowSelect,BorderStyle=BorderStyle.None,GridColor=Style.Tint,
             BackgroundColor=Color.FromArgb(248,250,252),CellBorderStyle=DataGridViewCellBorderStyle.SingleHorizontal,
-            EnableHeadersVisualStyles=false,ColumnHeadersBorderStyle=DataGridViewHeaderBorderStyle.None,ColumnHeadersHeight=33};
-        list.RowTemplate.Height=34;
+            EnableHeadersVisualStyles=false,ColumnHeadersBorderStyle=DataGridViewHeaderBorderStyle.None,ColumnHeadersHeight=38,
+            Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right};
+        list.RowTemplate.Height=38;
         list.ColumnHeadersDefaultCellStyle.BackColor=Style.Tint;list.ColumnHeadersDefaultCellStyle.ForeColor=Style.Sub;
-        list.ColumnHeadersDefaultCellStyle.Font=Style.F(13,true);
-        list.DefaultCellStyle.Font=Style.F(14);list.DefaultCellStyle.BackColor=Color.White;list.DefaultCellStyle.ForeColor=Style.Ink;
+        list.ColumnHeadersDefaultCellStyle.Font=Style.F(14,true);
+        list.DefaultCellStyle.Font=Style.F(15);list.DefaultCellStyle.BackColor=Color.White;list.DefaultCellStyle.ForeColor=Style.Ink;
         list.DefaultCellStyle.SelectionBackColor=Color.FromArgb(209,236,233);list.DefaultCellStyle.SelectionForeColor=Style.Ink;
         string[] titles={"  时间","帧","干员 / 物件","操作","落点","朝向","来源","状态"};int[] widths={94,52,106,96,133,64,53,69};
         for(int i=0;i<titles.Length;i++)list.Columns.Add(new DataGridViewTextBoxColumn{HeaderText=titles[i],Width=widths[i],SortMode=DataGridViewColumnSortMode.NotSortable});
         list.CellDoubleClick+=delegate(object sender,DataGridViewCellEventArgs a){if(a.RowIndex>=0)Edit(false);};
         list.Columns[0].DefaultCellStyle.Font=Typeface.Get(17,false,true);
         list.Columns[1].DefaultCellStyle.Font=Typeface.Get(16,false,true);
-        list.Columns[4].DefaultCellStyle.Font=Style.F(13);
-        list.Columns[5].DefaultCellStyle.Font=Style.F(14,true);
+        list.Columns[4].DefaultCellStyle.Font=Style.F(14);
+        list.Columns[5].DefaultCellStyle.Font=Style.F(15,true);
         Controls.Add(list);
-        var side=new Panel{Bounds=new Rectangle(730,255,246,240),BackColor=Style.Tint};Controls.Add(side);
-        previewTitle=Style.Text(side,"部署位置",10,3,228,29,14,Style.Ink,true);
-        selectedMap=new MapView(side,10,34,226,127){Cursor=Cursors.Hand};selectedMap.Click+=delegate{if(Selected()==null&&earlyMap!=null)EditBoard(earlyMap,earlyGen);else Edit(false);};
-        previewText=Style.Text(side,"",10,162,229,31,14,Style.Accent,true);
-        freeze=Style.Btn(side,"暂停取图校准",9,196,122,35,FreezeMap,true);
-        calibrate=Style.Btn(side,"用部署图",136,196,101,35,Calibrate);
+        var side=new Panel{Bounds=new Rectangle(770,276,246,264),BackColor=Style.Tint,Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Right};Controls.Add(side);
+        previewTitle=Style.Text(side,"部署位置",10,4,226,30,15,Style.Ink,true);
+        selectedMap=new MapView(side,10,38,226,130){Cursor=Cursors.Hand,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right};
+        selectedMap.Click+=delegate{if(Selected()==null&&earlyMap!=null)EditBoard(earlyMap,earlyGen);else Edit(false);};
+        previewText=Style.Text(side,"",10,174,226,32,15,Style.Accent,true);
+        previewText.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+        freeze=Style.Btn(side,"暂停取图校准",9,214,122,38,FreezeMap,true);
+        freeze.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        calibrate=Style.Btn(side,"用部署图",136,214,101,38,Calibrate);
+        calibrate.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
         list.SelectionChanged+=delegate{ShowSelected();};
-        Style.Btn(this,"补录",23,509,74,37,()=>Edit(true));Style.Btn(this,"核对",105,509,74,37,()=>Edit(false));
-        Style.Btn(this,"删除",187,509,74,37,Remove);
-        Style.Btn(this,"载入历史",272,509,106,37,LoadHistory);
-        Style.Btn(this,"记录目录",388,509,104,37,()=>{Directory.CreateDirectory(folder);Process.Start("explorer.exe","\""+folder+"\"");});
-        locate=Style.Btn(this,"定位上局文件",504,509,132,37,LocateLast);
+        var addEntry=Style.Btn(this,"补录",23,554,76,42,()=>Edit(true));addEntry.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        var checkEntry=Style.Btn(this,"核对",107,554,76,42,()=>Edit(false));checkEntry.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        var removeEntry=Style.Btn(this,"删除",191,554,76,42,Remove);removeEntry.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        var historyBtn=Style.Btn(this,"载入历史",275,554,110,42,LoadHistory);historyBtn.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        var folderBtn=Style.Btn(this,"记录目录",393,554,110,42,()=>{Directory.CreateDirectory(folder);Process.Start("explorer.exe","\""+folder+"\"");});folderBtn.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        locate=Style.Btn(this,"定位上局文件",511,554,138,42,LocateLast);locate.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
         locate.Enabled=false;
-        Style.Text(this,"双击可修改落点与朝向",646,509,168,35,14,Style.Sub);
-        saveRef=Style.Btn(this,"设为提示轴",820,509,156,37,UseCurrent,true);
-        launch=Style.Btn(this,"选择游戏窗口",23,556,146,34,Launch);
-        Style.Text(this,"最小化可继续记录，点 × 停录并收起",185,556,340,34,14,Style.Sub);
-        Style.Btn(this,"OBS 录制说明",700,556,139,34,()=>MessageBox.Show(this,
+        var editHint=Style.Text(this,"双击可修改落点与朝向",659,554,181,42,15,Style.Sub);
+        editHint.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+        saveRef=Style.Btn(this,"设为提示轴",856,554,160,42,UseCurrent,true);
+        saveRef.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
+        launch=Style.Btn(this,"选择游戏窗口",23,604,150,40,Launch);
+        launch.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        var minHint=Style.Text(this,"最小化可继续记录，点 × 停录并收起",185,604,527,40,15,Style.Sub);
+        minHint.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+        var obs=Style.Btn(this,"OBS 录制说明",728,604,148,40,()=>MessageBox.Show(this,
             "方法一  ·  窗口捕获\n先连接游戏，添加「窗口捕获」，选择\n[ruler-timer.exe] 明日方舟费用尺 - OBS。\n捕获方法选「自动」。若旧来源画面异常，请新建一个来源。\n\n"+
             "方法二  ·  浏览器来源（只显示计时）\n添加「浏览器」，勾选「本地文件」，选择费用尺目录中的\nOBS-clock.html，宽度填 480，高度填 128。\n计时器需保持运行，无需开启操作记录。\n\n"+
             "把来源放在游戏上方。费用条停走时，~ 表示按战斗速度估算。",
             "用 OBS 录制费用尺",MessageBoxButtons.OK,MessageBoxIcon.Information));
-        Style.Btn(this,"退出费用尺",851,556,125,34,()=>{exiting=true;Close();});
-        footer=Style.Text(this,note,23,593,952,35,13,Style.Sub);
+        obs.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
+        var exitBtn=Style.Btn(this,"退出费用尺",888,604,128,40,()=>{exiting=true;Close();});
+        exitBtn.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
+        footer=Style.Text(this,note,23,652,994,36,14,Style.Sub);
+        footer.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
         mini=new Mini(()=>Expand());
         tick.Tick+=delegate{UpdateScreen();};
         Shown+=delegate{Init();};
@@ -328,7 +423,30 @@ sealed class Dashboard:Form {
                 mini.Hide();Hide();return;
             }
             if(!layout&&!editing)DrainNotices();
-            if((pendingWrites.Count>0||savingError)&&MessageBox.Show("仍有未写入磁盘的记录，确定放弃并关闭？","未保存",MessageBoxButtons.YesNo)!=DialogResult.Yes){exiting=false;a.Cancel=true;return;}
+            if(exiting&&!saveClose.ExitRequested&&!discardingSaves){
+                saveClose.RequestExit();
+                if(engine.Recording)SetRecording(false,true);
+                CacheNotices();
+                DrainNotices();
+                engine.Stop();
+            }
+            if(exiting)saveClose.Request(true,saves.HasPending,discardingSaves,Engine.Now);
+            var closeDecision=saveClose.Request(false,saves.HasPending,discardingSaves,Engine.Now);
+            exiting=saveClose.ExitRequested;
+            waitingToClose=closeDecision!=SaveCloseDecision.Proceed;
+            if(closeDecision!=SaveCloseDecision.Proceed){
+                a.Cancel=true;
+                if(closeDecision==SaveCloseDecision.TimedOut){
+                    if(MessageBox.Show(this,"仍有记录未写入。放弃后台队列并退出？","未保存",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)==DialogResult.Yes){
+                        discardingSaves=true;saveClose.Reset();BeginInvoke(new Action(Close));return;
+                    }
+                    saveClose.ContinueWaiting(Engine.Now);
+                }
+                note="正在后台保存记录…";tick.Start();return;
+            }
+            if(discardingSaves)saves.Stop(false,TimeSpan.FromMilliseconds(50));
+            else saves.Stop(true,TimeSpan.FromMilliseconds(50));
+            saveClose.Reset();waitingToClose=false;
             engine.Stop();tick.Stop();mini.Dispose();
             if(tray!=null){tray.Visible=false;tray.Icon.Dispose();tray.ContextMenuStrip.Dispose();tray.Dispose();}
         };
@@ -383,10 +501,14 @@ sealed class Dashboard:Form {
     bool Running(){return engine.Running;}
     void Launch(){
         if(Running()){note="费用尺已启动。如需换窗口，请先从托盘退出计时器。";return;}
+        bool history=false,auto=false;
         editing=true;
         try{using(var pick=new Picker()){
-            if(pick.ShowDialog(this)==DialogResult.OK&&!pick.History){SetRecording(Engine.Saved,false);StartRuler(pick.Auto);}
+            if(pick.ShowDialog(this)!=DialogResult.OK)return;
+            history=pick.History;auto=pick.Auto;
         }}finally{editing=false;}
+        if(history){LoadHistory();return;}
+        SetRecording(Engine.Saved,false);StartRuler(auto);
     }
     void StartRuler(bool matched){
         try{
@@ -399,23 +521,52 @@ sealed class Dashboard:Form {
     bool Save(){
         if(draft=="")draft=NewDraft();
         try{
-            run.Save(draft);savingError=false;
-            note="已自动保存到 增强记录\\"+Path.GetFileName(draft);
-            if(generation>=0&&run.result!=null&&lastSaved!=draft)SavedBattle();
+            string path=draft;long id=saves.Enqueue(path,run.Snapshot());
+            saveVersions[path]=id;
+            string label=run.result==null?null:BattleWatch.Caption(run.result);
+            if(!string.IsNullOrEmpty(label))saveLabels[path]=label;
+            savingError=false;saveFailure="";
+            note="正在后台保存到 增强记录\\"+Path.GetFileName(path);
             return true;
-        }
-        catch(Exception ex){note="保存失败 · "+ex.Message;savingError=true;retry=Engine.Now+2500;return false;}
+        }catch(Exception ex){note="无法加入保存队列 · "+ex.Message;savingError=true;saveFailure=ex.Message;return false;}
     }
-    void SavedBattle(){
-        string label=BattleWatch.Caption(run.result);
-        string named=Path.Combine(folder,Path.GetFileNameWithoutExtension(draft)+"_"+label+".json");
-        // Rename the committed file, keeping the old name if a reader has it
-        // open. Never delete the live autosave or create a duplicate log.
-        try{File.Move(draft,named);draft=named;}catch(IOException){}catch(UnauthorizedAccessException){}
-        lastSaved=draft;locate.Enabled=true;
-        note=label+" · 已保存 "+run.events.Count+" 条操作至 增强记录\\"+Path.GetFileName(draft);
-        if(tray!=null&&tray.Visible){
-            try{tray.ShowBalloonTip(3500,"费用尺 · "+label,"已保存 "+run.events.Count+" 条操作。点击记录本的「定位上局文件」可查看。",ToolTipIcon.Info);}catch{}
+    void DrainSaveCompletions(){
+        SaveCompletion<RunFile> result;
+        while(saves.TryDequeue(out result)){
+            long latest;
+            if(!saveVersions.TryGetValue(result.Path,out latest)||result.Id!=latest)continue;
+            if(result.Error!=null){
+                savingError=true;saveFailure=result.Error.Message;
+                saveVersions[result.Path]=result.Id;
+                if(string.Equals(draft,result.Path,StringComparison.OrdinalIgnoreCase))note="保存失败，后台将重试 · "+saveFailure;
+                continue;
+            }
+            if(string.Equals(draft,result.Path,StringComparison.OrdinalIgnoreCase)){
+                run.omitted_images=result.Value.omitted_images;
+                var savedEvents=result.Value.events.ToDictionary(e=>e.id);
+                foreach(var current in run.events){
+                    Entry saved;
+                    if(savedEvents.TryGetValue(current.id,out saved)&&current.placement!=null&&saved.placement!=null&&saved.placement.photo==null)
+                        current.placement.photo=null;
+                }
+            }
+            savingError=false;saveFailure="";
+            string label;
+            if(saveLabels.TryGetValue(result.Path,out label)){
+                string named=Path.Combine(folder,Path.GetFileNameWithoutExtension(result.Path)+"_"+label+".json");
+                string committed=result.Path;
+                try{if(!string.Equals(result.Path,named,StringComparison.OrdinalIgnoreCase)){File.Move(result.Path,named);committed=named;}}
+                catch(IOException){}catch(UnauthorizedAccessException){}
+                saveLabels.Remove(result.Path);saveVersions.Remove(result.Path);
+                if(string.Equals(draft,result.Path,StringComparison.OrdinalIgnoreCase))draft=committed;
+                lastSaved=committed;locate.Enabled=true;
+                note=label+" · 已保存 "+result.Value.events.Count+" 条操作至 增强记录\\"+Path.GetFileName(committed);
+                if(tray!=null&&tray.Visible){try{tray.ShowBalloonTip(3500,"费用尺 · "+label,"已保存 "+result.Value.events.Count+" 条操作。点击记录本的「定位上局文件」可查看。",ToolTipIcon.Info);}catch{}}
+            }else{
+                note="已自动保存到 增强记录\\"+Path.GetFileName(result.Path);
+                if(string.Equals(draft,result.Path,StringComparison.OrdinalIgnoreCase))lastSaved=result.Path;
+                locate.Enabled=File.Exists(result.Path)||string.Equals(draft,result.Path,StringComparison.OrdinalIgnoreCase);
+            }
         }
     }
     void LocateLast(){
@@ -532,30 +683,31 @@ sealed class Dashboard:Form {
     }
     void NewBattle(int gen){
         FinishBattle("next",0);
-        if(savingError&&!Save()){pendingWrites.Add(new KeyValuePair<string,RunFile>(draft,run));}
-        generation=gen;run=new RunFile();draft=NewDraft();savingError=false;
+        generation=gen;run=new RunFile();draft=NewDraft();savingError=false;saveFailure="";
         if(gen==earlyGen&&earlyGrid!=null){
             run.grid=earlyGrid.Copy();if(keep.Checked&&earlyMap!=null)run.mapPhoto=earlyMap.photo;
         }else{earlyGrid=null;earlyMap=null;earlyGen=-1;}
         note="本局自动记录，标为“待核”的操作可双击确认。";
     }
     void UpdateScreen(){
-        if(editing||exiting)return;
+        if(!saveClose.ShouldProcessUiTick(editing))return;
         if(Interlocked.Exchange(ref engine.ShowRequested,0)!=0||(Program.Reopen!=null&&Program.Reopen.WaitOne(0)))Expand();
         if(Interlocked.Exchange(ref engine.TimerClosed,0)!=0){
             note="计时器已关闭。点击“选择游戏窗口”可重新连接。";
             if(!Visible&&!mini.Visible)Expand();
         }
         bool update=DrainNotices();
-        if(Engine.Now>=retry){
-            if(savingError)Save();
-            if(pendingWrites.Count>0){
-                retry=Engine.Now+3000;
-                try{
-                    pendingWrites[0].Value.Save(pendingWrites[0].Key);
-                    if(!locate.Enabled){lastSaved=pendingWrites[0].Key;locate.Enabled=true;}
-                    pendingWrites.RemoveAt(0);
-                }catch{pendingWrites.Add(pendingWrites[0]);pendingWrites.RemoveAt(0);}
+        DrainSaveCompletions();
+        if(saveClose.Waiting){
+            var closeDecision=saveClose.Request(saveClose.ExitRequested,saves.HasPending,discardingSaves,Engine.Now);
+            if(closeDecision==SaveCloseDecision.Proceed){
+                waitingToClose=false;exiting=true;BeginInvoke(new Action(Close));return;
+            }
+            if(closeDecision==SaveCloseDecision.TimedOut){
+                if(MessageBox.Show(this,"记录仍未能写入磁盘。放弃未完成保存并退出？","保存仍在重试",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)==DialogResult.Yes){
+                    discardingSaves=true;saveClose.Reset();exiting=true;BeginInvoke(new Action(Close));return;
+                }
+                saveClose.ContinueWaiting(Engine.Now);
             }
         }
         if(earlyGen!=-1&&earlyGen!=engine.Generation){earlyGen=-1;earlyGrid=null;earlyMap=null;update=true;}
@@ -599,9 +751,9 @@ sealed class Dashboard:Form {
         if(engine.Recording&&finished&&!savingError)mode.Text=BattleWatch.Caption(run.result)+"  ·  本局已保存";
         mode.ForeColor=engine.Recording?Style.Accent:Style.Sub;
         launch.Enabled=!engine.Online&&!Running();
-        footer.Text=pendingWrites.Count>0?"有历史记录未写入，正在重试。请勿关闭。":engine.Fault!=""?engine.Fault:engine.Recording&&engine.OcrError!=""?engine.OcrError:note;
+        footer.Text=saves.HasPending?(savingError?"保存失败，后台重试中 · "+saveFailure:"正在后台保存记录…"):engine.Fault!=""?engine.Fault:engine.Recording&&engine.OcrError!=""?engine.OcrError:note;
         footer.ForeColor=savingError||engine.Fault!=""||engine.Recording&&engine.OcrError!=""?Style.Warn:Style.Sub;
-        if(run.omitted_images>0&&!savingError&&pendingWrites.Count==0)footer.Text="文件较大，已略过 "+run.omitted_images+" 张缩略图，操作与坐标已保留。 "+footer.Text;
+        if(run.omitted_images>0&&!savingError&&!saves.HasPending)footer.Text="文件较大，已略过 "+run.omitted_images+" 张缩略图，操作与坐标已保留。 "+footer.Text;
         int n=reference.events.Count;disable.Enabled=n>0;
         bool waiting=engine.Online&&engine.Generation>0&&(!engine.Active||!live);
         var upcoming=reference.events.Where(e=>!finished&&!waiting&&!e.review&&(!engine.Active||!live||e.elapsed_frames>=t.Elapsed-12)).Take(2).ToList();
@@ -665,7 +817,7 @@ sealed class Dashboard:Form {
                 if(d.ShowDialog(this)!=DialogResult.OK)return;
                 var other=RunFile.Load(d.FileName);
                 if(DrainNotices())RefreshList();
-                if(savingError&&!Save()){MessageBox.Show(this,"当前记录尚未写入，请检查记录目录后重试。","未切换记录");return;}
+                if(savingError||saves.HasPending){MessageBox.Show(this,"当前记录仍在后台保存或重试。完成后再载入历史记录。","未切换记录");return;}
                 bool same=engine.Online&&generation>=0&&generation==engine.Generation&&run.result==null;
                 if(engine.Recording&&(engine.Active||same)){StoreReference(other);return;}
                 if(same){pausedRun=run;pausedDraft=draft;pausedGen=generation;}

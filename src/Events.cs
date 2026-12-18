@@ -47,6 +47,8 @@ internal sealed class Entry {
 }
 internal sealed class RunFile {
     public int format_version=2;
+    const int CurrentFormat=2;
+    const string UpgradeMessage="此记录由更新版本创建，请升级程序后再编辑。";
     // Optional metadata on a battle log, never copied to a Next Step axis.
     public string result,ended_at;
     public int end_frames,omitted_images;
@@ -99,7 +101,9 @@ internal sealed class RunFile {
     public static RunFile Load(string path) {
         if(new FileInfo(path).Length>Limit)throw new InvalidDataException("时间轴文件过大");
         var file=Serializer().Deserialize<RunFile>(File.ReadAllText(path));
-        if(file==null||file.events==null||file.events.Count>10000)throw new InvalidDataException("无效时间轴");
+        if(file==null)throw new InvalidDataException("无效时间轴");
+        if(file.format_version>CurrentFormat)throw new InvalidDataException(UpgradeMessage);
+        if(file.events==null||file.events.Count>10000)throw new InvalidDataException("无效时间轴");
         if(BattleWatch.Caption(file.result)=="")file.result=file.ended_at=null;
         if(file.grid!=null&&!file.grid.Valid())file.grid=null;
         if(file.grid==null||!file.grid.paused||file.mapPhoto!=null&&file.mapPhoto.Length>415000)file.mapPhoto=null;
@@ -154,17 +158,24 @@ internal sealed class RunFile {
         if(Encoding.UTF8.GetByteCount(json)>Limit)throw new InvalidDataException("记录文件超过 32 MB");
         return json;
     }
-    public void Save(string path) {
+    public RunFile Snapshot(){
+        return new RunFile{format_version=format_version,result=result,ended_at=ended_at,end_frames=end_frames,
+            omitted_images=omitted_images,grid=grid==null?null:grid.Copy(),mapPhoto=mapPhoto,
+            events=events.Select(e=>e.Clone()).ToList()};
+    }
+    public int Save(string path) {
+        if(format_version>CurrentFormat)throw new InvalidDataException(UpgradeMessage);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
         string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try{
-            format_version=2;
+            format_version=CurrentFormat;
             List<Placement> skipped;
             string json=Encode(out skipped);
             File.WriteAllText(tmp,json,new UTF8Encoding(false));
             if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
             foreach(var p in skipped)p.photo=null;
             omitted_images+=skipped.Count;
+            return skipped.Count;
         }finally{if(File.Exists(tmp))File.Delete(tmp);}
     }
 }

@@ -8,25 +8,25 @@
 //! responsive even under heavy load.
 
 use std::sync::{
+    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::Receiver,
-    Arc,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use ruler_core::{
-    analysis::scanner::{self, BattleState},
-    pipeline::{frame::Frame as PipelineFrame, ConsumerPipe, PipelineInfo},
     Analyzer, PixelFormat,
+    analysis::scanner::{self, BattleState},
+    pipeline::{ConsumerPipe, PipelineInfo, frame::Frame as PipelineFrame},
 };
 
 use crate::{
     debug_recorder::DebugRecorder,
     telemetry::RunTelemetryStats,
     ui_state::{
-        format_time_from_frames, ApiFrameRecord, ApiStateSnapshot, FrameDisplayMode, OverlayMode,
-        ResetKind,
+        ApiFrameRecord, ApiStateSnapshot, FrameDisplayMode, OverlayMode, ResetKind,
+        format_time_from_frames,
     },
     worker::{SharedAppState, WorkerTimingSnapshot},
 };
@@ -80,6 +80,9 @@ pub struct AnalyzerConfig {
     pub calibration_path: Option<std::path::PathBuf>,
     /// Pipeline info (for window_info, used by the cursor guard).
     pub pipeline_info: PipelineInfo,
+    /// Optional dynamic snapshot source (e.g. `CapturePipeline::current_info`)
+    /// used to refresh `window_info` when the capture target resizes.
+    pub pipeline_info_source: Option<Arc<dyn Fn() -> PipelineInfo + Send + Sync>>,
     pub telemetry_stats: Arc<RunTelemetryStats>,
     /// Windows-only cursor guard. Detects when the in-game self-drawn
     /// cursor overlaps the cost bar so the frame is skipped.
@@ -137,6 +140,7 @@ impl AnalyzerConsumer {
             timer_reset_undo: TimerResetUndo::default(),
             debug_recorder,
             pipeline_info: config.pipeline_info,
+            pipeline_info_source: config.pipeline_info_source,
             telemetry_stats: config.telemetry_stats,
             calibrating: false,
         };
@@ -233,6 +237,28 @@ impl AnalyzerConsumer {
 
                     match pipe.recv_frame() {
                         Ok(frame) => {
+                            // Refresh tracked pipeline metadata (window_info is
+                            // live per frame) and, on a capture-target resize,
+                            // rebuild the ROI and drop this frame so no
+                            // stale-size data mixes with the new size.
+                            let current_info =
+                                ctx.pipeline_info_source.as_ref().map(|source| source());
+                            if update_pipeline_dimensions(
+                                &mut ctx.pipeline_info,
+                                &mut ctx.analyzer,
+                                frame.width,
+                                frame.height,
+                                current_info.as_ref(),
+                            ) {
+                                reset_after_dimension_change(
+                                    &state,
+                                    &mut ctx,
+                                    frame.width,
+                                    frame.height,
+                                );
+                                continue;
+                            }
+
                             // Stay silent whenever the worker owns the UI:
                             // during an explicit calibration (the collector
                             // owns it) or whenever no calibration is loaded
@@ -287,6 +313,7 @@ struct AnalyzerContext {
     timer_reset_undo: TimerResetUndo,
     debug_recorder: Option<DebugRecorder>,
     pipeline_info: PipelineInfo,
+    pipeline_info_source: Option<Arc<dyn Fn() -> PipelineInfo + Send + Sync>>,
     telemetry_stats: Arc<RunTelemetryStats>,
     calibrating: bool,
 }
@@ -312,6 +339,61 @@ impl TimerResetUndo {
     fn is_available(self) -> bool {
         self.previous_elapsed_frames.is_some()
     }
+}
+
+/// Pure predicate: do the incoming frame dimensions differ from the tracked
+/// pipeline dimensions?
+fn pipeline_dimensions_changed(pipeline_info: &PipelineInfo, width: u32, height: u32) -> bool {
+    pipeline_info.width != width || pipeline_info.height != height
+}
+
+/// Refresh the tracked pipeline metadata from the dynamic snapshot and rebuild
+/// the analyzer ROI when the frame size differs from the currently tracked
+/// size. `window_info` and `pipe_name` are refreshed on every call because the
+/// target window can move without resizing. Returns `true` when the dimensions
+/// changed (and the ROI was rebuilt).
+fn update_pipeline_dimensions(
+    pipeline_info: &mut PipelineInfo,
+    analyzer: &mut Analyzer,
+    width: u32,
+    height: u32,
+    current_info: Option<&PipelineInfo>,
+) -> bool {
+    if let Some(current_info) = current_info {
+        pipeline_info.window_info = current_info.window_info;
+        if pipeline_info.pipe_name != current_info.pipe_name {
+            pipeline_info.pipe_name = current_info.pipe_name.clone();
+        }
+    }
+    if !pipeline_dimensions_changed(pipeline_info, width, height) {
+        return false;
+    }
+    pipeline_info.width = width;
+    pipeline_info.height = height;
+    analyzer.set_roi(width as i32, height as i32);
+    true
+}
+
+/// Reset all analyzer-consumer state that is only valid for a single capture
+/// size, publish the new dimensions, and leave the next frame to be analyzed
+/// under the rebuilt ROI.
+fn reset_after_dimension_change(
+    state: &SharedAppState,
+    ctx: &mut AnalyzerContext,
+    width: u32,
+    height: u32,
+) {
+    ctx.analyzer.reset_timer();
+    ctx.stall = Default::default();
+    ctx.last_elapsed_frames = 0;
+    ctx.last_total_frames = 0;
+    ctx.last_cost_is_negative = false;
+    ctx.last_recorded_frame_id = None;
+    ctx.lap_start_frame = None;
+    ctx.timer_reset_undo.clear();
+    state.update_ui(|ui, _| {
+        ui.capture_dimensions = Some((width, height));
+    });
 }
 
 fn analyze_and_publish(state: &SharedAppState, ctx: &mut AnalyzerContext, frame: &PipelineFrame) {
@@ -589,4 +671,140 @@ fn _suppress_unused() {
     let _ = PixelFormat::Rgba;
     let _: Option<Instant> = None;
     let _: Option<ApiStateSnapshot> = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use ruler_core::{analysis::roi, capture::WindowInfo};
+
+    use super::*;
+
+    fn pipeline_info(width: u32, height: u32) -> PipelineInfo {
+        PipelineInfo {
+            width,
+            height,
+            window_info: None,
+            pipe_name: "test-pipe".to_string(),
+        }
+    }
+
+    #[test]
+    fn pipeline_dimensions_changed_compares_both_axes() {
+        let info = pipeline_info(1280, 720);
+        assert!(!pipeline_dimensions_changed(&info, 1280, 720));
+        assert!(pipeline_dimensions_changed(&info, 1920, 720));
+        assert!(pipeline_dimensions_changed(&info, 1280, 1080));
+    }
+
+    #[test]
+    fn update_pipeline_dimensions_rebuilds_roi_only_on_size_change() {
+        let mut info = pipeline_info(1280, 720);
+        let mut analyzer = Analyzer::new();
+        analyzer.set_ui_scaler(0.8);
+        analyzer.set_roi(1280, 720);
+        let old_roi = analyzer.roi();
+        assert_eq!(
+            old_roi,
+            Some(roi::find_cost_bar_roi_with_ui_scaler(1280, 720, 0.8))
+        );
+
+        assert!(!update_pipeline_dimensions(
+            &mut info,
+            &mut analyzer,
+            1280,
+            720,
+            None
+        ));
+        assert_eq!(info.width, 1280);
+        assert_eq!(info.height, 720);
+        assert_eq!(analyzer.roi(), old_roi);
+
+        assert!(update_pipeline_dimensions(
+            &mut info,
+            &mut analyzer,
+            1920,
+            1080,
+            None
+        ));
+        assert_eq!(info.width, 1920);
+        assert_eq!(info.height, 1080);
+        assert_eq!(info.pipe_name, "test-pipe");
+        assert_eq!(
+            analyzer.roi(),
+            Some(roi::find_cost_bar_roi_with_ui_scaler(1920, 1080, 0.8))
+        );
+        assert_ne!(analyzer.roi(), old_roi);
+    }
+
+    #[test]
+    fn update_pipeline_dimensions_refreshes_window_metadata_from_snapshot() {
+        let old_window = WindowInfo {
+            hwnd: 100,
+            client_left: 0,
+            client_top: 0,
+            width: 1280,
+            height: 720,
+        };
+        let new_window = WindowInfo {
+            hwnd: 200,
+            client_left: 12,
+            client_top: 34,
+            width: 1920,
+            height: 1080,
+        };
+        let mut info = pipeline_info(1280, 720);
+        info.window_info = Some(old_window);
+        let mut snapshot = pipeline_info(1920, 1080);
+        snapshot.window_info = Some(new_window);
+        snapshot.pipe_name = "new-pipe".to_string();
+        let mut analyzer = Analyzer::new();
+        analyzer.set_roi(1280, 720);
+
+        assert!(update_pipeline_dimensions(
+            &mut info,
+            &mut analyzer,
+            1920,
+            1080,
+            Some(&snapshot)
+        ));
+        assert_eq!(info.width, 1920);
+        assert_eq!(info.height, 1080);
+        assert_eq!(info.window_info, Some(new_window));
+        assert_eq!(info.pipe_name, "new-pipe");
+    }
+
+    #[test]
+    fn update_pipeline_dimensions_refreshes_window_metadata_without_resize() {
+        let old_window = WindowInfo {
+            hwnd: 100,
+            client_left: 0,
+            client_top: 0,
+            width: 1280,
+            height: 720,
+        };
+        let moved_window = WindowInfo {
+            hwnd: 100,
+            client_left: 42,
+            client_top: 64,
+            width: 1280,
+            height: 720,
+        };
+        let mut info = pipeline_info(1280, 720);
+        info.window_info = Some(old_window);
+        let mut snapshot = pipeline_info(1280, 720);
+        snapshot.window_info = Some(moved_window);
+        let mut analyzer = Analyzer::new();
+        analyzer.set_roi(1280, 720);
+        let old_roi = analyzer.roi();
+
+        assert!(!update_pipeline_dimensions(
+            &mut info,
+            &mut analyzer,
+            1280,
+            720,
+            Some(&snapshot)
+        ));
+        assert_eq!(info.window_info, Some(moved_window));
+        assert_eq!(analyzer.roi(), old_roi);
+    }
 }

@@ -47,14 +47,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::capture::{create_backend, CaptureBackend, CaptureConfig, CapturedFrame, WindowInfo};
+use crate::capture::{CaptureBackend, CaptureConfig, CapturedFrame, WindowInfo, create_backend};
 use crate::pipeline::cursor::{ConsumerPolicy, Cursor, CursorRegistry};
 use crate::pipeline::frame::{Frame, FrameId};
 use crate::pipeline::store::{FrameStore, SpillConfig, StoreError};
-use crate::pipeline::timing::{capture_interval_from_delay_ms, CaptureThrottle};
+use crate::pipeline::timing::{CaptureThrottle, capture_interval_from_delay_ms};
 
 #[cfg(windows)]
-pub use crate::pipeline::pipe::{protocol, ConsumerPipe, PipeError, PipeHandle, PipeServer};
+pub use crate::pipeline::pipe::{ConsumerPipe, PipeError, PipeHandle, PipeServer, protocol};
 
 /// Errors that can occur while starting or running the pipeline.
 #[derive(Debug)]
@@ -157,6 +157,14 @@ struct ConsumerEntry {
     latest_seen: AtomicU64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CaptureMeta {
+    dimensions: (u32, u32),
+    window_info: Option<WindowInfo>,
+}
+
+const IN_ORDER_WAIT_HEARTBEAT: Duration = Duration::from_millis(100);
+
 struct PipelineInner {
     store: FrameStore,
     /// Monotonically increasing frame id counter. The next captured frame
@@ -179,6 +187,9 @@ struct PipelineInner {
     /// future observability endpoints.
     #[allow(dead_code)]
     cursor_registry: CursorRegistry,
+    /// Dynamic capture target metadata, updated when capture succeeds or the
+    /// backend reconnects.
+    capture_meta: Mutex<CaptureMeta>,
     shutdown: AtomicBool,
     #[cfg(windows)]
     pipe_server: Option<PipeServer>,
@@ -193,25 +204,32 @@ impl PipelineInner {
         self.frame_available.notify_all();
     }
 
-    fn wait_for_new_frame(&self, after_id: FrameId) {
-        // Spin until either a new frame arrives or shutdown.
+    fn wait_for_new_frame(&self, after_id: FrameId) -> bool {
+        // Wait until a newer frame exists, shutdown is requested, or the
+        // heartbeat interval expires so InOrder consumers can observe idle
+        // capture and check cancellation.
+        let deadline = Instant::now() + IN_ORDER_WAIT_HEARTBEAT;
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
-                return;
+                return false;
             }
             if self.latest_frame_id.load(Ordering::Acquire) > after_id {
-                return;
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
             }
             let lock = self
                 .frame_available_lock
                 .lock()
                 .expect("frame_available lock poisoned");
             if self.latest_frame_id.load(Ordering::Acquire) > after_id {
-                return;
+                return true;
             }
             let _ = self
                 .frame_available
-                .wait_timeout(lock, Duration::from_millis(50))
+                .wait_timeout(lock, deadline.saturating_duration_since(now))
                 .expect("frame_available wait poisoned");
         }
     }
@@ -222,6 +240,22 @@ impl PipelineInner {
             .lock()
             .expect("cursor_advanced lock poisoned");
         self.cursor_advanced.notify_all();
+    }
+
+    fn update_capture_meta(&self, dimensions: (u32, u32), window_info: Option<WindowInfo>) {
+        let mut meta = self
+            .capture_meta
+            .lock()
+            .expect("capture_meta lock poisoned");
+        meta.dimensions = dimensions;
+        meta.window_info = window_info;
+    }
+
+    fn capture_meta(&self) -> CaptureMeta {
+        *self
+            .capture_meta
+            .lock()
+            .expect("capture_meta lock poisoned")
     }
 }
 
@@ -277,6 +311,10 @@ impl CapturePipeline {
             cursor_advanced: Condvar::new(),
             cursor_advanced_lock: Mutex::new(()),
             cursor_registry: CursorRegistry::new(),
+            capture_meta: Mutex::new(CaptureMeta {
+                dimensions: dims,
+                window_info,
+            }),
             shutdown: AtomicBool::new(false),
             #[cfg(windows)]
             pipe_server: Some(pipe_server),
@@ -340,8 +378,23 @@ impl CapturePipeline {
         Ok((pipeline, info))
     }
 
+    /// Initial pipeline information captured at [`Self::start`]. For the
+    /// latest dimensions/window metadata after a reconnect, use
+    /// [`Self::current_info`].
     pub fn info(&self) -> &PipelineInfo {
         &self.info
+    }
+
+    /// Current capture target dimensions and window metadata. Updated as the
+    /// capture loop observes new frames or reconnects the backend.
+    pub fn current_info(&self) -> PipelineInfo {
+        let meta = self.inner.capture_meta();
+        PipelineInfo {
+            width: meta.dimensions.0,
+            height: meta.dimensions.1,
+            window_info: meta.window_info,
+            pipe_name: self.info.pipe_name.clone(),
+        }
     }
 
     pub fn pipe_name(&self) -> &str {
@@ -404,34 +457,94 @@ fn io_err_from(ctx: &str, e: std::io::Error) -> std::io::Error {
     std::io::Error::other(format!("failed to spawn {ctx}: {e}"))
 }
 
+const CAPTURE_ERROR_LOG_INTERVAL: u32 = 120;
+const RECONNECT_ERROR_LOG_INTERVAL: u32 = 10;
+const DEFAULT_RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug)]
+struct CaptureRecoveryPolicy {
+    initial_backoff: Duration,
+    max_backoff: Duration,
+}
+
+impl CaptureRecoveryPolicy {
+    fn next_backoff(&self, current: Duration) -> Duration {
+        current.saturating_mul(2).min(self.max_backoff)
+    }
+}
+
+impl Default for CaptureRecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: DEFAULT_RECONNECT_BACKOFF,
+            max_backoff: MAX_RECONNECT_BACKOFF,
+        }
+    }
+}
+
 /// Capture loop: continuously captures frames from the backend and pushes
-/// them to the frame store.
+/// them to the frame store. On a capture error the dead backend connection is
+/// discarded and re-established with bounded exponential backoff.
 fn run_capture_loop(
+    inner: Arc<PipelineInner>,
+    backend: Box<dyn CaptureBackend>,
+    throttle: CaptureThrottle,
+) {
+    run_capture_loop_with_recovery(
+        inner,
+        backend,
+        throttle,
+        CaptureRecoveryPolicy::default(),
+        sleep_or_shutdown,
+    );
+}
+
+fn run_capture_loop_with_recovery<F>(
     inner: Arc<PipelineInner>,
     mut backend: Box<dyn CaptureBackend>,
     throttle: CaptureThrottle,
-) {
+    recovery: CaptureRecoveryPolicy,
+    mut sleep_or_shutdown: F,
+) where
+    F: FnMut(&PipelineInner, Duration) -> bool,
+{
     let pipeline_start = Instant::now();
-    let mut misses = 0u32;
+    let mut capture_error_streak = 0u32;
     while !inner.shutdown.load(Ordering::Relaxed) {
         let capture_start = Instant::now();
         let captured: CapturedFrame = match backend.capture_frame() {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                if capture_error_streak > 0 {
+                    log::info!(
+                        "capture pipeline: capture recovered after {capture_error_streak} consecutive error(s)"
+                    );
+                    capture_error_streak = 0;
+                }
+                frame
+            }
             Err(error) => {
                 if inner.shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                misses = misses.saturating_add(1);
-                if misses == 1 || misses % 120 == 0 {
-                    log::error!("capture pipeline: backend error: {error}");
+                capture_error_streak = capture_error_streak.saturating_add(1);
+                if capture_error_streak == 1
+                    || capture_error_streak % CAPTURE_ERROR_LOG_INTERVAL == 0
+                {
+                    log::error!(
+                        "capture pipeline: capture error (streak {capture_error_streak}): {error}; reconnecting"
+                    );
                 }
-                thread::sleep(Duration::from_millis(if misses < 5 { 50 } else { 250 }));
+                backend.disconnect();
+                if !reconnect_backend(&inner, &mut *backend, recovery, &mut sleep_or_shutdown) {
+                    break;
+                }
                 continue;
             }
         };
-        misses = 0;
         let capture_dur_us = capture_start.elapsed().as_micros() as u64;
         let timestamp_ns = pipeline_start.elapsed().as_nanos() as u64;
+        inner.update_capture_meta((captured.width, captured.height), backend.window_info());
 
         let frame_id = inner.next_frame_id.fetch_add(1, Ordering::SeqCst);
         let frame = Frame {
@@ -452,6 +565,82 @@ fn run_capture_loop(
     }
     log::info!("capture pipeline: capture loop exiting");
     backend.disconnect();
+}
+
+fn reconnect_backend<F>(
+    inner: &PipelineInner,
+    backend: &mut dyn CaptureBackend,
+    recovery: CaptureRecoveryPolicy,
+    sleep_or_shutdown: &mut F,
+) -> bool
+where
+    F: FnMut(&PipelineInner, Duration) -> bool,
+{
+    let mut backoff = recovery.initial_backoff;
+    let mut attempt = 0u32;
+    loop {
+        if inner.shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        if sleep_or_shutdown(inner, backoff) {
+            return false;
+        }
+        if inner.shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+
+        attempt = attempt.saturating_add(1);
+        match backend.connect() {
+            Ok(()) => {
+                let dims = backend.dimensions();
+                let window_info = backend.window_info();
+                inner.update_capture_meta(dims, window_info);
+                log::info!(
+                    "capture pipeline: reconnected to backend after {attempt} attempt(s): dimensions={}x{}, window_info={:?}",
+                    dims.0,
+                    dims.1,
+                    window_info
+                );
+                return true;
+            }
+            Err(error) => {
+                let next_backoff = recovery.next_backoff(backoff);
+                if attempt == 1 || attempt % RECONNECT_ERROR_LOG_INTERVAL == 0 {
+                    log::error!(
+                        "capture pipeline: reconnect attempt {attempt} failed: {error}; next retry in {:?}",
+                        next_backoff
+                    );
+                }
+                backoff = next_backoff;
+            }
+        }
+    }
+}
+
+/// Sleep for `duration`, waking early with `true` if the pipeline shuts down.
+fn sleep_or_shutdown(inner: &PipelineInner, duration: Duration) -> bool {
+    if duration.is_zero() {
+        return inner.shutdown.load(Ordering::SeqCst);
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        if inner.shutdown.load(Ordering::SeqCst) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return inner.shutdown.load(Ordering::SeqCst);
+        }
+        let wait = (deadline - now).min(Duration::from_millis(50));
+        let lock = inner
+            .frame_available_lock
+            .lock()
+            .expect("frame_available lock poisoned");
+        let _ = inner
+            .frame_available
+            .wait_timeout(lock, wait)
+            .expect("frame_available wait poisoned");
+    }
 }
 
 /// Accept loop (Windows only): accepts new named pipe connections and
@@ -517,19 +706,31 @@ fn run_sender_loop(
     cursor: Arc<Cursor>,
 ) {
     match policy {
-        ConsumerPolicy::InOrder => run_in_order_sender(&inner, &mut pipe, &cursor),
+        ConsumerPolicy::InOrder => run_in_order_sender(&inner, &mut pipe, &cursor, false),
+        ConsumerPolicy::InOrderCancellable => run_in_order_sender(&inner, &mut pipe, &cursor, true),
         ConsumerPolicy::SkipToLatest => run_skip_to_latest_sender(&inner, &mut pipe, &cursor),
     }
 }
 
 #[cfg(windows)]
-fn run_in_order_sender(inner: &PipelineInner, pipe: &mut PipeHandle, cursor: &Cursor) {
+fn run_in_order_sender(
+    inner: &PipelineInner,
+    pipe: &mut PipeHandle,
+    cursor: &Cursor,
+    cancellable: bool,
+) {
     while !inner.shutdown.load(Ordering::Relaxed) {
         let next_id = cursor.next_to_deliver();
-        // Wait until a frame with id >= next_id exists.
-        inner.wait_for_new_frame(next_id.saturating_sub(1));
-        if inner.shutdown.load(Ordering::Relaxed) {
-            break;
+        // Wait until a frame with id >= next_id exists, or send a heartbeat so
+        // consumers with cancellation needs can poll without closing the pipe.
+        if !inner.wait_for_new_frame(next_id.saturating_sub(1)) {
+            if inner.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            if cancellable && pipe::write_wait(pipe).is_err() {
+                break;
+            }
+            continue;
         }
         let latest = inner.latest_frame_id.load(Ordering::Acquire);
         if next_id > latest {
@@ -599,7 +800,7 @@ fn run_skip_to_latest_sender(inner: &PipelineInner, pipe: &mut PipeHandle, curso
 
         let last_delivered = cursor.next_to_deliver().saturating_sub(1);
         // Wait until a frame newer than last_delivered exists.
-        inner.wait_for_new_frame(last_delivered);
+        let _ = inner.wait_for_new_frame(last_delivered);
         if inner.shutdown.load(Ordering::Relaxed) {
             let _ = pipe::write_no_frame(pipe);
             break;
@@ -678,4 +879,247 @@ fn run_janitor_loop(inner: Arc<PipelineInner>) {
             .expect("cursor_advanced wait poisoned");
     }
     log::info!("capture pipeline: janitor loop exiting");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CaptureBackend, CaptureMeta, CapturePipeline, CaptureRecoveryPolicy, CaptureThrottle,
+        CursorRegistry, FrameStore, PipelineInfo, PipelineInner, SpillConfig, WindowInfo,
+        run_capture_loop_with_recovery,
+    };
+    use crate::analysis::scanner::PixelFormat;
+    use crate::capture::CapturedFrame;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    fn test_inner(
+        name: &str,
+        dimensions: (u32, u32),
+        window_info: Option<WindowInfo>,
+    ) -> (Arc<PipelineInner>, PathBuf) {
+        let spill_dir =
+            std::env::temp_dir().join(format!("ruler-pipeline-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        let store = FrameStore::new(SpillConfig {
+            spill_dir: spill_dir.clone(),
+            max_in_memory_bytes: 16 * 1024 * 1024,
+        })
+        .expect("create test frame store");
+        let inner = Arc::new(PipelineInner {
+            store,
+            next_frame_id: AtomicU64::new(0),
+            latest_frame_id: AtomicU64::new(0),
+            consumers: Mutex::new(HashMap::new()),
+            frame_available: Condvar::new(),
+            frame_available_lock: Mutex::new(()),
+            cursor_advanced: Condvar::new(),
+            cursor_advanced_lock: Mutex::new(()),
+            cursor_registry: CursorRegistry::new(),
+            capture_meta: Mutex::new(CaptureMeta {
+                dimensions,
+                window_info,
+            }),
+            shutdown: AtomicBool::new(false),
+            #[cfg(windows)]
+            pipe_server: None,
+        });
+        (inner, spill_dir)
+    }
+
+    struct RecoveringBackend {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        inner: Arc<PipelineInner>,
+        capture_calls: u32,
+        dimensions: (u32, u32),
+        window_info: Option<WindowInfo>,
+    }
+
+    impl CaptureBackend for RecoveringBackend {
+        fn connect(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("connect");
+            self.dimensions = (640, 360);
+            self.window_info = Some(WindowInfo {
+                hwnd: 42,
+                client_left: 10,
+                client_top: 20,
+                width: 640,
+                height: 360,
+            });
+            Ok(())
+        }
+
+        fn capture_frame(&mut self) -> Result<CapturedFrame, String> {
+            self.capture_calls += 1;
+            if self.capture_calls == 1 {
+                self.events.lock().unwrap().push("capture_error");
+                return Err("backend disconnected".to_string());
+            }
+            self.events.lock().unwrap().push("capture_ok");
+            self.inner.shutdown.store(true, Ordering::SeqCst);
+            let (width, height) = self.dimensions;
+            Ok(CapturedFrame {
+                data: vec![0; (width * height * 4) as usize],
+                width,
+                height,
+                format: PixelFormat::Bgra,
+            })
+        }
+
+        fn disconnect(&mut self) {
+            self.events.lock().unwrap().push("disconnect");
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            self.dimensions
+        }
+
+        fn window_info(&self) -> Option<WindowInfo> {
+            self.window_info
+        }
+    }
+
+    #[test]
+    fn capture_error_disconnects_reconnects_and_updates_current_info() {
+        let (inner, spill_dir) = test_inner("recover", (100, 100), None);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let backend = RecoveringBackend {
+            events: Arc::clone(&events),
+            inner: Arc::clone(&inner),
+            capture_calls: 0,
+            dimensions: (100, 100),
+            window_info: None,
+        };
+        let policy = CaptureRecoveryPolicy::default();
+        let mut sleeps = Vec::new();
+
+        run_capture_loop_with_recovery(
+            Arc::clone(&inner),
+            Box::new(backend),
+            CaptureThrottle::new(None),
+            policy,
+            |inner, delay| {
+                sleeps.push(delay);
+                inner.shutdown.load(Ordering::SeqCst)
+            },
+        );
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            &recorded[..4],
+            &["capture_error", "disconnect", "connect", "capture_ok"]
+        );
+        assert_eq!(recorded.last(), Some(&"disconnect"));
+        assert_eq!(sleeps, vec![policy.initial_backoff]);
+
+        let pipeline = CapturePipeline {
+            inner: Arc::clone(&inner),
+            info: PipelineInfo {
+                width: 100,
+                height: 100,
+                window_info: None,
+                pipe_name: "test-pipe".to_string(),
+            },
+            capture_thread: None,
+            accept_thread: None,
+            janitor_thread: None,
+        };
+        let info = pipeline.current_info();
+        assert_eq!((info.width, info.height), (640, 360));
+        assert_eq!(
+            info.window_info,
+            Some(WindowInfo {
+                hwnd: 42,
+                client_left: 10,
+                client_top: 20,
+                width: 640,
+                height: 360,
+            })
+        );
+        assert_eq!(info.pipe_name, "test-pipe");
+        assert_eq!((pipeline.info().width, pipeline.info().height), (100, 100));
+
+        drop(pipeline);
+        let _ = std::fs::remove_dir_all(spill_dir);
+    }
+
+    struct FailingBackend {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl CaptureBackend for FailingBackend {
+        fn connect(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("connect_fail");
+            Err("still down".to_string())
+        }
+
+        fn capture_frame(&mut self) -> Result<CapturedFrame, String> {
+            self.events.lock().unwrap().push("capture_error");
+            Err("down".to_string())
+        }
+
+        fn disconnect(&mut self) {
+            self.events.lock().unwrap().push("disconnect");
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            (100, 100)
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_is_bounded_and_interruptible_by_shutdown() {
+        let (inner, spill_dir) = test_inner("backoff", (100, 100), None);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let backend = FailingBackend {
+            events: Arc::clone(&events),
+        };
+        let policy = CaptureRecoveryPolicy {
+            initial_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(120),
+        };
+        let mut sleeps = Vec::new();
+
+        run_capture_loop_with_recovery(
+            Arc::clone(&inner),
+            Box::new(backend),
+            CaptureThrottle::new(None),
+            policy,
+            |inner, delay| {
+                sleeps.push(delay);
+                if sleeps.len() >= 4 {
+                    inner.shutdown.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(120),
+                Duration::from_millis(120),
+            ]
+        );
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|event| **event == "connect_fail")
+                .count(),
+            3
+        );
+        assert_eq!(recorded.first(), Some(&"capture_error"));
+        assert_eq!(recorded.get(1), Some(&"disconnect"));
+        assert_eq!(recorded.last(), Some(&"disconnect"));
+
+        let _ = std::fs::remove_dir_all(spill_dir);
+    }
 }

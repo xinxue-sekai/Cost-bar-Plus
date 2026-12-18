@@ -3,9 +3,9 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, TryRecvError},
-        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -333,9 +333,9 @@ impl Drop for WorkerRuntime {
 use std::sync::mpsc::Sender;
 
 use ruler_core::{
+    CapturePipeline,
     analysis::roi,
     pipeline::{PipelineConfig, PipelineInfo},
-    CapturePipeline,
 };
 
 use crate::{
@@ -360,8 +360,7 @@ struct WorkerContext {
     display_mode: FrameDisplayMode,
     log_session_dir: PathBuf,
     session_id: String,
-    pipeline: Option<CapturePipeline>,
-    pipeline_info: Option<PipelineInfo>,
+    pipeline: Option<Arc<Mutex<CapturePipeline>>>,
     analyzer_command_tx: Option<Sender<AnalyzerCommand>>,
     analyzer: Option<AnalyzerConsumer>,
     debug_recorder: Option<DebugRecorderConsumer>,
@@ -402,7 +401,6 @@ fn run_worker_loop(
         log_session_dir,
         session_id,
         pipeline: None,
-        pipeline_info: None,
         analyzer_command_tx: None,
         analyzer: None,
         debug_recorder: None,
@@ -426,8 +424,8 @@ fn run_worker_loop(
     if let Some(tx) = context.analyzer_command_tx.take() {
         let _ = tx.send(AnalyzerCommand::Shutdown);
     }
-    if let Some(mut pipeline) = context.pipeline.take() {
-        pipeline.shutdown();
+    if let Some(pipeline) = context.pipeline.take() {
+        lock_pipeline(&pipeline).shutdown();
     }
     drop(context.analyzer.take());
     drop(context.debug_recorder.take());
@@ -436,6 +434,12 @@ fn run_worker_loop(
     {
         log::warn!("{error}");
     }
+}
+
+fn lock_pipeline(
+    pipeline: &Arc<Mutex<CapturePipeline>>,
+) -> std::sync::MutexGuard<'_, CapturePipeline> {
+    pipeline.lock().expect("capture pipeline lock poisoned")
 }
 
 fn bootstrap(context: &mut WorkerContext, state: Arc<SharedAppState>) -> Result<(), String> {
@@ -471,6 +475,7 @@ fn bootstrap(context: &mut WorkerContext, state: Arc<SharedAppState>) -> Result<
                 context.config.screenshot_delay_ms.unwrap_or(16.0).max(16.0),
             ));
     let (pipeline, info) = CapturePipeline::start(pipeline_config).map_err(|e| e.to_string())?;
+    let pipeline = Arc::new(Mutex::new(pipeline));
     log::info!(
         "capture pipeline started: {}x{}, pipe={}",
         info.width,
@@ -502,7 +507,7 @@ fn bootstrap(context: &mut WorkerContext, state: Arc<SharedAppState>) -> Result<
     };
 
     // Spawn the Layer 2 analyzer consumer (SkipToLatest).
-    let analyzer_pipe = pipeline
+    let analyzer_pipe = lock_pipeline(&pipeline)
         .connect_consumer(
             ruler_core::pipeline::cursor::ConsumerPolicy::SkipToLatest,
             0,
@@ -513,11 +518,16 @@ fn bootstrap(context: &mut WorkerContext, state: Arc<SharedAppState>) -> Result<
         .active_profile
         .as_ref()
         .map(|name| context.profiles.calibration_path(name));
+    let pipeline_info_source: Arc<dyn Fn() -> PipelineInfo + Send + Sync> = {
+        let pipeline = Arc::clone(&pipeline);
+        Arc::new(move || lock_pipeline(&pipeline).current_info())
+    };
     let analyzer_config = AnalyzerConfig {
         display_mode: context.display_mode,
         ui_scaler,
         calibration_path: initial_cal_path,
         pipeline_info: info.clone(),
+        pipeline_info_source: Some(pipeline_info_source),
         telemetry_stats: Arc::clone(&context.telemetry_stats),
         #[cfg(windows)]
         cursor_guard,
@@ -557,7 +567,7 @@ fn bootstrap(context: &mut WorkerContext, state: Arc<SharedAppState>) -> Result<
     )?;
 
     if debug_plan.raw_video {
-        let recorder_pipe = pipeline
+        let recorder_pipe = lock_pipeline(&pipeline)
             .connect_consumer(ruler_core::pipeline::cursor::ConsumerPolicy::InOrder, 0)
             .map_err(|e| format!("failed to connect debug recorder consumer: {e}"))?;
         let recorder_config = DebugRecorderConfig {
@@ -582,7 +592,6 @@ fn bootstrap(context: &mut WorkerContext, state: Arc<SharedAppState>) -> Result<
     }
 
     context.pipeline = Some(pipeline);
-    context.pipeline_info = Some(info);
     context.analyzer_command_tx = Some(analyzer_tx);
     context.analyzer = Some(analyzer);
 
@@ -821,19 +830,19 @@ fn run_calibration(state: &SharedAppState, context: &mut WorkerContext) -> Resul
     // current latest frame. Frame 0 was released long ago by the janitor, and
     // calibration only needs consecutive frames from "now" onward.
     let pipeline = context.pipeline.as_ref().ok_or("pipeline missing")?;
-    let start_frame = pipeline.latest_frame_id();
-    let cal_pipe = pipeline
-        .connect_consumer(
-            ruler_core::pipeline::cursor::ConsumerPolicy::InOrder,
-            start_frame,
-        )
-        .map_err(|e| format!("failed to connect calibration consumer: {e}"))?;
+    let cal_pipe = {
+        let pipeline = lock_pipeline(pipeline);
+        let start_frame = pipeline.latest_frame_id();
+        pipeline
+            .connect_consumer(
+                ruler_core::pipeline::cursor::ConsumerPolicy::InOrderCancellable,
+                start_frame,
+            )
+            .map_err(|e| format!("failed to connect calibration consumer: {e}"))?
+    };
 
-    // Get ROI from pipeline dimensions.
-    let info = context
-        .pipeline_info
-        .clone()
-        .ok_or("pipeline info missing")?;
+    // Get ROI from the pipeline's current (possibly resized) dimensions.
+    let info = lock_pipeline(pipeline).current_info();
     let roi = roi::find_cost_bar_roi_with_ui_scaler(
         info.width as i32,
         info.height as i32,
@@ -1007,8 +1016,8 @@ fn sleep_until(deadline: Instant, running: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
 
     use super::*;

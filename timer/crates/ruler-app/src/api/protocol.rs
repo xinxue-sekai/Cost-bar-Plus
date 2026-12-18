@@ -3,7 +3,8 @@ use serde_json::Value;
 
 use crate::{
     commands::UiCommand,
-    ui_state::{parse_timer_input_frames, FrameDisplayMode},
+    profiles::validate_profile_filename,
+    ui_state::{FrameDisplayMode, parse_timer_input_frames},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,14 +74,14 @@ impl RawClientRequest {
             "startCalibration" => ClientAction::SendCommand(UiCommand::StartCalibration),
             "cancelCalibration" => ClientAction::CancelCalibration,
             "useProfile" => ClientAction::SendCommand(UiCommand::UseProfile {
-                filename: self.required_text("filename", self.filename.clone())?,
+                filename: self.required_profile_filename("filename", self.filename.clone())?,
             }),
             "renameProfile" => ClientAction::SendCommand(UiCommand::RenameProfile {
-                old: self.required_text("old", self.old.clone())?,
+                old: self.required_profile_filename("old", self.old.clone())?,
                 new_base: self.required_text("newBase", self.new_base.clone())?,
             }),
             "deleteProfile" => ClientAction::SendCommand(UiCommand::DeleteProfile {
-                filename: self.required_text("filename", self.filename.clone())?,
+                filename: self.required_profile_filename("filename", self.filename.clone())?,
             }),
             "setDisplayMode" => {
                 let value = self.required_text("displayMode", self.display_mode.clone())?;
@@ -134,6 +135,17 @@ impl RawClientRequest {
             ));
         }
         Ok(trimmed.to_string())
+    }
+
+    fn required_profile_filename(
+        &self,
+        field: &'static str,
+        value: Option<String>,
+    ) -> Result<String, RequestError> {
+        let filename = self.required_text(field, value)?;
+        validate_profile_filename(&filename)
+            .map_err(|reason| self.error("invalid_request", format!("field '{field}' {reason}")))?;
+        Ok(filename)
     }
 
     fn required_i32(&self, field: &'static str, value: Option<i32>) -> Result<i32, RequestError> {
@@ -190,7 +202,7 @@ impl RawClientRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_client_request, ClientAction};
+    use super::{ClientAction, parse_client_request};
     use crate::{commands::UiCommand, ui_state::FrameDisplayMode};
     use serde_json::json;
 
@@ -309,6 +321,47 @@ mod tests {
 
         assert_eq!(error.code, "invalid_request");
         assert_eq!(error.message, "field 'filename' must not be empty");
+    }
+
+    #[test]
+    fn accepts_sample_profile_filename() {
+        let request = parse_client_request(r#"{"type":"useProfile","filename":"sample_30f.json"}"#)
+            .expect("valid sample profile filename");
+
+        assert_eq!(
+            request.action,
+            ClientAction::SendCommand(UiCommand::UseProfile {
+                filename: "sample_30f.json".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_profile_filenames() {
+        let invalid_filenames = [
+            " ",
+            "..",
+            "../evil.json",
+            "dir/evil.json",
+            "dir\\evil.json",
+            "/abs.json",
+            "C:\\abs.json",
+            "C:evil.json",
+            ".json",
+            "evil.txt",
+        ];
+        for filename in invalid_filenames {
+            let requests = [
+                json!({"type":"useProfile","filename": filename}),
+                json!({"type":"deleteProfile","filename": filename}),
+                json!({"type":"renameProfile","old": filename, "newBase":"renamed"}),
+            ];
+            for request in requests {
+                let error = parse_client_request(&request.to_string())
+                    .expect_err("unsafe profile filename should fail");
+                assert_eq!(error.code, "invalid_request", "request: {request}");
+            }
+        }
     }
 
     #[test]
