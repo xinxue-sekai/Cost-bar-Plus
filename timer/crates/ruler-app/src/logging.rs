@@ -20,6 +20,10 @@ const DEFAULT_LEVEL: LevelFilter = LevelFilter::Info;
 const TRACE_LEVEL: LevelFilter = LevelFilter::Trace;
 const RETENTION_DAYS: u64 = 7;
 const RETENTION_SECS: u64 = RETENTION_DAYS * 24 * 60 * 60;
+const SESSION_LOG_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+const TOTAL_LOG_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const SESSION_LIMIT_NOTICE: &str =
+    "logging: app.log reached the 8 MiB session limit; further file logging stopped\n";
 
 #[derive(Clone, Debug)]
 pub struct LoggingRuntime {
@@ -51,6 +55,12 @@ impl LoggingRuntime {
 
         let now_secs = now_unix_secs();
         let session_dir = create_session_dir(&log_root_dir, now_secs)?;
+        cleanup_old_sessions(&log_root_dir, now_secs, &session_dir);
+        let session_limit_bytes = remaining_session_log_budget(
+            &log_root_dir,
+            &session_dir,
+            TOTAL_LOG_BUDGET_BYTES,
+        );
         let log_file_path = session_dir.join("app.log");
         let log_file = File::create(&log_file_path).map_err(|error| {
             format!(
@@ -66,7 +76,11 @@ impl LoggingRuntime {
                 DEFAULT_LEVEL
             },
         ))));
-        let logger = SessionLogger::new(Arc::clone(&effective_level), log_file);
+        let logger = SessionLogger::new(
+            Arc::clone(&effective_level),
+            log_file,
+            session_limit_bytes,
+        );
         log::set_boxed_logger(Box::new(logger))
             .map_err(|error| format!("failed to install logger: {error}"))?;
         log::set_max_level(LevelFilter::Trace);
@@ -78,11 +92,11 @@ impl LoggingRuntime {
         };
 
         runtime.apply_trace_setting(trace_enabled);
-        cleanup_old_sessions(&log_root_dir, now_secs, &runtime.session_dir);
         log::info!(
-            "file logging initialized: session_dir={}, root={}",
+            "file logging initialized: session_dir={}, root={}, session_limit_bytes={}",
             runtime.session_dir.display(),
-            log_root_dir.display()
+            log_root_dir.display(),
+            session_limit_bytes
         );
         if let Some(level) = runtime.override_level {
             log::info!("RUST_LOG developer override active at {level:?}");
@@ -109,14 +123,56 @@ impl LoggingRuntime {
 
 struct SessionLogger {
     effective_level: Arc<AtomicUsize>,
-    file: Mutex<LineWriter<File>>,
+    file: Mutex<SessionLogFile>,
+}
+
+struct SessionLogFile {
+    writer: LineWriter<File>,
+    limit_bytes: u64,
+    written_bytes: u64,
+    stopped: bool,
+}
+
+impl SessionLogFile {
+    fn write_line(&mut self, line: &str) {
+        if self.stopped {
+            return;
+        }
+        let data_limit = self
+            .limit_bytes
+            .saturating_sub(SESSION_LIMIT_NOTICE.len() as u64);
+        let bytes = line.as_bytes();
+        if self.written_bytes.saturating_add(bytes.len() as u64) <= data_limit {
+            let _ = self.writer.write_all(bytes);
+            let _ = self.writer.flush();
+            self.written_bytes = self.written_bytes.saturating_add(bytes.len() as u64);
+            return;
+        }
+        self.stopped = true;
+        if self
+            .written_bytes
+            .saturating_add(SESSION_LIMIT_NOTICE.len() as u64)
+            <= self.limit_bytes
+        {
+            let _ = self.writer.write_all(SESSION_LIMIT_NOTICE.as_bytes());
+            let _ = self.writer.flush();
+            self.written_bytes = self
+                .written_bytes
+                .saturating_add(SESSION_LIMIT_NOTICE.len() as u64);
+        }
+    }
 }
 
 impl SessionLogger {
-    fn new(effective_level: Arc<AtomicUsize>, file: File) -> Self {
+    fn new(effective_level: Arc<AtomicUsize>, file: File, limit_bytes: u64) -> Self {
         Self {
             effective_level,
-            file: Mutex::new(LineWriter::new(file)),
+            file: Mutex::new(SessionLogFile {
+                writer: LineWriter::new(file),
+                limit_bytes,
+                written_bytes: 0,
+                stopped: false,
+            }),
         }
     }
 
@@ -141,8 +197,7 @@ impl Log for SessionLogger {
 
         let line = format_log_line(record);
         if let Ok(mut file) = self.file.lock() {
-            let _ = file.write_all(line.as_bytes());
-            let _ = file.flush();
+            file.write_line(&line);
         }
 
         let mut stderr = io::stderr().lock();
@@ -151,7 +206,7 @@ impl Log for SessionLogger {
 
     fn flush(&self) {
         if let Ok(mut file) = self.file.lock() {
-            let _ = file.flush();
+            let _ = file.writer.flush();
         }
     }
 }
@@ -189,6 +244,57 @@ fn create_session_dir(root: &Path, now_secs: u64) -> Result<PathBuf, String> {
     Ok(session_dir)
 }
 
+fn remaining_session_log_budget(
+    root: &Path,
+    current_session_dir: &Path,
+    budget_bytes: u64,
+) -> u64 {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+
+    let mut existing = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current_session_dir {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_strict_session_dir_name(&name) {
+            continue;
+        }
+        let log_path = path.join("app.log");
+        let Ok(metadata) = fs::symlink_metadata(&log_path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        existing = existing.saturating_add(metadata.len());
+    }
+
+    budget_bytes
+        .saturating_sub(existing)
+        .min(SESSION_LOG_LIMIT_BYTES)
+}
+
+fn is_strict_session_dir_name(name: &str) -> bool {
+    let Some(prefix) = session_timestamp_prefix(name) else {
+        return false;
+    };
+    let Some(pid) = name[prefix.len()..].strip_prefix('_') else {
+        return false;
+    };
+    !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn cleanup_old_sessions(root: &Path, now_secs: u64, current_session_dir: &Path) {
     let cutoff = timestamp_prefix(now_secs.saturating_sub(RETENTION_SECS));
     let entries = match fs::read_dir(root) {
@@ -213,6 +319,9 @@ fn cleanup_old_sessions(root: &Path, now_secs: u64, current_session_dir: &Path) 
 
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if !is_strict_session_dir_name(&name) {
+            continue;
+        }
         let Some(prefix) = session_timestamp_prefix(&name) else {
             continue;
         };
@@ -366,6 +475,81 @@ mod tests {
             parse_override_level("warn,ruler_core=trace,icu_provider::error=error"),
             Some(LevelFilter::Trace)
         );
+    }
+
+    fn temp_log_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "ruler-logging-{name}-{}-{nanos}",
+            process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp log dir");
+        dir
+    }
+
+    #[test]
+    fn session_logger_stops_at_limit_with_single_notice() {
+        let dir = temp_log_dir("session-limit");
+        let path = dir.join("app.log");
+        let file = File::create(&path).unwrap();
+        let logger = SessionLogger::new(
+            Arc::new(AtomicUsize::new(level_to_usize(LevelFilter::Info))),
+            file,
+            256,
+        );
+        let record = Record::builder()
+            .args(format_args!("message payload"))
+            .level(Level::Info)
+            .target("test")
+            .build();
+        for _ in 0..20 {
+            Log::log(&logger, &record);
+        }
+        Log::flush(&logger);
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.len() as u64 <= 256);
+        assert_eq!(content.matches(SESSION_LIMIT_NOTICE).count(), 1);
+        let lines_before = content.lines().count();
+        Log::log(&logger, &record);
+        Log::flush(&logger);
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(after, content);
+        assert_eq!(after.lines().count(), lines_before);
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn remaining_budget_counts_only_strict_session_app_logs() {
+        let root = temp_log_dir("budget");
+        let make_session = |name: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let old = make_session("20260101_000000_1");
+        let newer = make_session("20260102_000000_2");
+        let current = make_session("20260103_000000_3");
+        let user_dir = make_session("user-files");
+        let odd = make_session("20260104_000000_abc");
+        fs::write(old.join("app.log"), vec![b'a'; 60]).unwrap();
+        fs::write(old.join("capture.mkv"), vec![b'c'; 400]).unwrap();
+        fs::write(newer.join("app.log"), vec![b'b'; 60]).unwrap();
+        fs::write(current.join("app.log"), b"current").unwrap();
+        fs::write(user_dir.join("app.log"), vec![b'u'; 500]).unwrap();
+        fs::write(odd.join("app.log"), vec![b'o'; 500]).unwrap();
+
+        assert_eq!(remaining_session_log_budget(&root, &current, 1200), 1080);
+        assert_eq!(remaining_session_log_budget(&root, &current, 100), 0);
+        assert!(old.join("app.log").exists());
+        assert!(newer.join("app.log").exists());
+        assert!(user_dir.join("app.log").exists());
+        assert!(odd.join("app.log").exists());
+
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]

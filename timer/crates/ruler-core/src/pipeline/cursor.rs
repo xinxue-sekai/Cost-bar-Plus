@@ -38,21 +38,21 @@ impl ConsumerPolicy {
 /// Tracks the position of a single consumer in the frame stream.
 ///
 /// Two positions are tracked:
-/// - `delivered`: the id of the most recent frame that has been *sent* to this
-///   consumer's pipe. The pipeline will not re-send any frame with id <= this.
+/// - `next_to_deliver`: the smallest frame id this consumer may still receive.
+///   The pipeline will not re-send any frame with id below this.
 /// - `acked`: the id of the most recent frame the consumer has *finished*
 ///   processing and signalled back via [`ConsumerHandle::ack`](super::ConsumerHandle::ack).
-///   The [`FrameStore`](super::store::FrameStore) may release any frame with
-///   id <= `min(all consumers' acked)`.
+///   The [`FrameStore`](super::store::FrameStore) may release frames up to
+///   `min(releasable_upto)` over `InOrder` / `InOrderCancellable` consumers.
 ///
-/// For `SkipToLatest` consumers, `delivered` is updated atomically whenever a
-/// new frame is produced (without waiting for the consumer to ask), and `acked`
-/// is updated to `delivered` immediately — the consumer has no way to signal
-/// partial processing because it only ever sees the latest frame.
+/// For `SkipToLatest` consumers, `next_to_deliver` and `acked` are advanced
+/// when the newest frame is written to the consumer — the consumer has no way
+/// to signal partial processing because it only ever sees the latest frame.
+/// SkipToLatest consumers never hold retention; the newest frame is always
+/// retained for them.
 ///
-/// For `InOrder` consumers, `delivered` advances one frame at a time as the
-/// pipeline writes to the pipe, and `acked` advances when the consumer sends
-/// an ack packet.
+/// For `InOrder` consumers, `next_to_deliver` advances as the consumer acks
+/// each frame, and `acked` advances when the consumer sends an ack packet.
 pub struct Cursor {
     policy: ConsumerPolicy,
     /// Next frame id to deliver to this consumer. Equivalent to
@@ -127,6 +127,20 @@ impl Cursor {
     /// with id <= this value are safe to release (subject to other consumers).
     pub fn acked(&self) -> FrameId {
         *self.acked.lock().expect("cursor acked poisoned")
+    }
+
+    /// Highest frame id this in-order consumer is done with, for retention
+    /// decisions. Returns `None` while the consumer has not been handed any
+    /// frame yet (including a consumer starting at frame 0, whose acked value
+    /// is clamped to 0 but which has processed nothing). Never releases the
+    /// frame the consumer is currently being sent: a frame is only releasable
+    /// once it has been delivered and acknowledged.
+    pub fn releasable_upto(&self) -> Option<FrameId> {
+        let next = self.next_to_deliver();
+        if next == 0 {
+            return None;
+        }
+        Some(self.acked().min(next - 1))
     }
 }
 

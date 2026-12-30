@@ -14,13 +14,17 @@
 
 use std::{
     fs,
-    io::{BufWriter, Write},
+    io::{self, BufWriter, Write},
     path::Path,
     process::{Child, Command, Stdio},
     sync::Arc,
     thread::{self, JoinHandle},
     time::Instant,
 };
+
+const ANALYSIS_CSV_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
+/// 512 MiB output cap passed to ffmpeg via `-fs`.
+const CAPTURE_VIDEO_LIMIT_ARG: &str = "536870912";
 
 use ruler_core::{engine::FrameResult, pipeline::frame::Frame as PipelineFrame, PixelFormat};
 
@@ -62,26 +66,35 @@ struct CsvWriter {
     inner: BufWriter<fs::File>,
     frame_count: u64,
     start: Instant,
+    limit_bytes: u64,
+    written_bytes: u64,
 }
 
 impl CsvWriter {
     fn new(path: &Path) -> std::io::Result<Self> {
+        Self::new_with_limit(path, ANALYSIS_CSV_LIMIT_BYTES)
+    }
+
+    fn new_with_limit(path: &Path, limit_bytes: u64) -> std::io::Result<Self> {
         let file = fs::File::create(path)?;
         let mut inner = BufWriter::new(file);
-        inner.write_all(
-            b"frame_index,timestamp_ms,raw_pixel_width,logical_frame,\
+        let header = b"frame_index,timestamp_ms,raw_pixel_width,logical_frame,\
               total_frames_in_cycle,cost_is_negative,elapsed_frames,\
               capture_duration_us,phase,battle_state,\
               advanced_frames,accumulator_fp,frames_until_next_cost,\
-              match_error_px,boundary_corrected\n",
-        )?;
+              match_error_px,boundary_corrected\n";
+        inner.write_all(header)?;
         Ok(Self {
             inner,
             frame_count: 0,
             start: Instant::now(),
+            limit_bytes,
+            written_bytes: header.len() as u64,
         })
     }
 
+    /// Returns `Ok(false)` when the row would exceed the configured byte limit;
+    /// the caller should stop writing further rows.
     fn write_row(
         &mut self,
         raw_pixel_width: Option<i32>,
@@ -92,7 +105,7 @@ impl CsvWriter {
         capture_dur_us: u128,
         battle_state: ruler_core::BattleState,
         timing: Option<ruler_core::TimingDebug>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<bool> {
         let ts_us = self.start.elapsed().as_micros();
         let phase = match (logical_frame, total_frames_in_cycle) {
             (Some(lf), tfc) if tfc > 0 => Some(lf as f64 / tfc as f64),
@@ -110,9 +123,8 @@ impl CsvWriter {
             None => ",,,,".to_string(),
         };
 
-        writeln!(
-            self.inner,
-            "{},{},{},{},{},{},{},{},{},{},{}",
+        let row = format!(
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
             self.frame_count,
             ts_us / 1000,
             raw_pixel_width.map_or(String::new(), |v| v.to_string()),
@@ -124,9 +136,18 @@ impl CsvWriter {
             phase.map_or(String::new(), |p| format!("{:.6}", p)),
             battle_state.as_str(),
             timing_cols,
-        )?;
+        );
+        if self
+            .written_bytes
+            .saturating_add(row.len() as u64)
+            > self.limit_bytes
+        {
+            return Ok(false);
+        }
+        self.inner.write_all(row.as_bytes())?;
+        self.written_bytes = self.written_bytes.saturating_add(row.len() as u64);
         self.frame_count += 1;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -143,6 +164,47 @@ use std::process::ChildStdin;
 /// input rate so wallclock timestamps are preserved at millisecond precision.
 const FFMPEG_WALLCLOCK_INPUT_FPS: &str = "1000";
 
+fn build_ffmpeg_args(
+    pix_fmt: &str,
+    width: u32,
+    height: u32,
+    output_path: &Path,
+) -> Vec<String> {
+    vec![
+        "-y".to_string(),
+        "-use_wallclock_as_timestamps".to_string(),
+        "1".to_string(),
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-pixel_format".to_string(),
+        pix_fmt.to_string(),
+        "-video_size".to_string(),
+        format!("{width}x{height}"),
+        "-framerate".to_string(),
+        FFMPEG_WALLCLOCK_INPUT_FPS.to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+        "-an".to_string(),
+        "-sn".to_string(),
+        "-dn".to_string(),
+        "-copyts".to_string(),
+        "-start_at_zero".to_string(),
+        "-fps_mode".to_string(),
+        "passthrough".to_string(),
+        "-c:v".to_string(),
+        "libx265".to_string(),
+        "-crf".to_string(),
+        "0".to_string(),
+        "-preset".to_string(),
+        "ultrafast".to_string(),
+        "-pix_fmt".to_string(),
+        "yuv444p".to_string(),
+        "-fs".to_string(),
+        CAPTURE_VIDEO_LIMIT_ARG.to_string(),
+        output_path.to_string_lossy().into_owned(),
+    ]
+}
+
 struct FfmpegPipe {
     /// Option so we can move out and drop stdin *before* waiting on the child.
     stdin: Option<ChildStdin>,
@@ -152,37 +214,7 @@ struct FfmpegPipe {
 impl FfmpegPipe {
     fn spawn(pix_fmt: &str, width: u32, height: u32, output_path: &Path) -> Result<Self, String> {
         let mut child = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-use_wallclock_as_timestamps",
-                "1",
-                "-f",
-                "rawvideo",
-                "-pixel_format",
-                pix_fmt,
-                "-video_size",
-                &format!("{width}x{height}"),
-                "-framerate",
-                FFMPEG_WALLCLOCK_INPUT_FPS,
-                "-i",
-                "pipe:0",
-                "-an",
-                "-sn",
-                "-dn",
-                "-copyts",
-                "-start_at_zero",
-                "-fps_mode",
-                "passthrough",
-                "-c:v",
-                "libx265",
-                "-crf",
-                "0",
-                "-preset",
-                "ultrafast",
-                "-pix_fmt",
-                "yuv444p",
-                &output_path.to_string_lossy(),
-            ])
+            .args(build_ffmpeg_args(pix_fmt, width, height, output_path))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -201,13 +233,11 @@ impl FfmpegPipe {
     }
 
     fn write_frame(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        match self.stdin {
-            Some(ref mut w) => {
-                w.write_all(buf)?;
-                w.flush()
-            }
-            None => Ok(()),
-        }
+        let Some(ref mut w) = self.stdin else {
+            return Ok(());
+        };
+        w.write_all(buf)?;
+        w.flush()
     }
 }
 
@@ -218,7 +248,7 @@ impl Drop for FfmpegPipe {
             let _ = w.flush();
             drop(w);
         }
-        // 2. Now wait for ffmpeg to finish
+        // 2. Wait for ffmpeg to finish writing its tail after seeing EOF.
         if let Some(mut child) = self.child.take() {
             let _ = child.wait();
         }
@@ -302,8 +332,8 @@ impl DebugRecorder {
 
     /// Record the analysis CSV row for one frame.
     pub fn record_analysis_row(&mut self, result: &FrameResult, capture_dur_us: u128) {
-        if let Some(ref mut csv) = self.csv {
-            if let Err(e) = csv.write_row(
+        let outcome = match self.csv.as_mut() {
+            Some(csv) => csv.write_row(
                 result.raw_pixel_width,
                 result.logical_frame,
                 result.total_frames_in_cycle,
@@ -312,7 +342,19 @@ impl DebugRecorder {
                 capture_dur_us,
                 result.battle_state,
                 result.timing_debug,
-            ) {
+            ),
+            None => return,
+        };
+        match outcome {
+            Ok(true) => {}
+            Ok(false) => {
+                log::warn!(
+                    "debug recording: analysis.csv reached {} MiB limit, stopping csv",
+                    ANALYSIS_CSV_LIMIT_BYTES / (1024 * 1024)
+                );
+                self.csv = None;
+            }
+            Err(e) => {
                 log::error!("debug recording: csv write error, stopping csv: {e}");
                 self.csv = None;
             }
@@ -327,7 +369,13 @@ impl DebugRecorder {
             let mut buf = (*frame.data).clone();
             flip_rows(&mut buf, self.width, self.height, self.bpp);
             if let Err(e) = pipe.write_frame(&buf) {
-                log::error!("debug recording: ffmpeg write error, stopping video: {e}");
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    log::info!(
+                        "debug recording: ffmpeg pipe closed (size limit or exit), stopping video"
+                    );
+                } else {
+                    log::error!("debug recording: ffmpeg write error, stopping video: {e}");
+                }
                 self.ffmpeg = None;
             }
         }
@@ -394,6 +442,12 @@ impl DebugRecorderConsumer {
                             recorder.record_pipeline_frame(&frame);
                             if let Err(err) = pipe.ack(frame.id) {
                                 log::debug!("debug recorder: ack failed: {err}");
+                                break;
+                            }
+                            if recorder.ffmpeg.is_none() {
+                                log::info!(
+                                    "debug recorder: video stopped, releasing ordered consumer"
+                                );
                                 break;
                             }
                         }
@@ -513,5 +567,54 @@ mod tests {
         assert!(lines[1].ends_with(",12,3,30,0,123,456,0.100000,1x_running,2,100,3,4,1"));
 
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn analysis_csv_stops_at_byte_limit() {
+        let dir = temp_debug_dir("csv-limit");
+        let path = dir.join("analysis.csv");
+        let mut writer = CsvWriter::new_with_limit(&path, 400).unwrap();
+        let mut accepted = 0;
+        let mut stopped = false;
+        for i in 0..20 {
+            let ok = writer
+                .write_row(
+                    Some(1),
+                    Some(3),
+                    30,
+                    false,
+                    i,
+                    456,
+                    BattleState::OneXRunning,
+                    None,
+                )
+                .unwrap();
+            if !ok {
+                stopped = true;
+                break;
+            }
+            accepted += 1;
+        }
+        drop(writer);
+
+        assert!(stopped);
+        assert!(accepted > 0 && accepted < 20);
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.len() as u64 <= 400);
+        assert_eq!(content.lines().count(), accepted + 1);
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn ffmpeg_args_keep_codec_and_cap_output_size() {
+        let args = build_ffmpeg_args("rgba", 64, 32, Path::new("capture.mkv"));
+        let fs_pos = args.iter().position(|arg| arg == "-fs").unwrap();
+        assert_eq!(args[fs_pos + 1], "536870912");
+        assert_eq!(args.last().unwrap(), "capture.mkv");
+        assert!(args.windows(2).any(|pair| pair[0] == "-crf" && pair[1] == "0"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-pix_fmt" && pair[1] == "yuv444p"));
     }
 }

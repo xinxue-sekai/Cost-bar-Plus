@@ -1,9 +1,12 @@
-//! Frame store with in-memory ring buffer and disk spill.
+//! Frame store with an in-memory buffer and an optional disk spill mode.
 //!
 //! The [`FrameStore`] is the central buffer that holds captured frames until
-//! all consumers have finished processing them. When the in-memory footprint
-//! exceeds the configured byte threshold, the oldest still-needed frames are
-//! spilled to disk and reloaded on demand.
+//! all in-order consumers have finished processing them. The production
+//! capture pipeline uses [`FrameStore::memory_only`], which never creates
+//! directories, never writes frames to disk and never spills; capture is
+//! bounded by backpressure instead. The disk-spill path (and its eager
+//! spill-directory creation) is kept unchanged for callers that explicitly
+//! construct a store with [`FrameStore::new`].
 //!
 //! Concurrency model
 //! -----------------
@@ -74,6 +77,9 @@ pub struct FrameStoreInner {
     spill_config: SpillConfig,
     spill_counter: u64,
     spilling: HashSet<FrameId>,
+    /// When false the store is memory-only: no spill files are ever written
+    /// and the spill directory is never created.
+    disk_spill_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +106,7 @@ pub struct FrameStore {
 }
 
 impl FrameStore {
+    /// Create a store that may spill older frames to disk when over budget.
     pub fn new(spill_config: SpillConfig) -> std::io::Result<Self> {
         std::fs::create_dir_all(&spill_config.spill_dir)?;
         Ok(Self {
@@ -109,8 +116,26 @@ impl FrameStore {
                 spill_config,
                 spill_counter: 0,
                 spilling: HashSet::new(),
+                disk_spill_enabled: true,
             }),
         })
+    }
+
+    /// Create a memory-only store. It never touches the filesystem: no spill
+    /// directory is created and [`Self::maybe_spill`] is a no-op returning 0.
+    /// The production capture pipeline uses this mode so frames only ever
+    /// live in memory and growth is bounded by backpressure, not by disk.
+    pub fn memory_only(spill_config: SpillConfig) -> Self {
+        Self {
+            inner: Mutex::new(FrameStoreInner {
+                slots: BTreeMap::new(),
+                total_in_memory_bytes: 0,
+                spill_config,
+                spill_counter: 0,
+                spilling: HashSet::new(),
+                disk_spill_enabled: false,
+            }),
+        }
     }
 
     /// Add a freshly captured frame to the store. Returns the frame's assigned
@@ -155,30 +180,35 @@ impl FrameStore {
     /// has computed the new minimum acked id.
     pub fn release_before(&self, acked: FrameId) {
         let mut inner = self.inner.lock().expect("frame store poisoned");
-        let to_remove: Vec<FrameId> = inner.slots.range(..=acked).map(|(id, _)| *id).collect();
-        for id in to_remove {
-            if let Some(slot) = inner.slots.remove(&id) {
-                match slot {
-                    FrameSlot::InMemory(f) => {
-                        inner.total_in_memory_bytes = inner
-                            .total_in_memory_bytes
-                            .saturating_sub(f.approx_heap_bytes());
-                    }
-                    FrameSlot::Spilled(sp) => {
-                        // Best-effort delete of the spill file; ignore errors.
-                        let _ = std::fs::remove_file(&sp.spill_path);
-                    }
-                }
-            }
+        release_upto(&mut inner, acked);
+    }
+
+    /// Release all frames with id <= `acked` except the newest retained frame,
+    /// which is always kept so `SkipToLatest` consumers and late-arriving
+    /// readers can always fetch it. Returns the number of frames removed.
+    pub fn release_before_keep_latest(&self, acked: FrameId) -> usize {
+        let mut inner = self.inner.lock().expect("frame store poisoned");
+        let Some(latest) = inner.slots.keys().next_back().copied() else {
+            return 0;
+        };
+        if latest == 0 {
+            // The only retained frame is the newest one.
+            return 0;
         }
+        let limit = acked.min(latest - 1);
+        release_upto(&mut inner, limit)
     }
 
     /// If the in-memory footprint exceeds the configured threshold, spill the
     /// oldest in-memory frames to disk until under threshold. Returns the
-    /// number of frames spilled.
+    /// number of frames spilled. Always returns `Ok(0)` for a memory-only
+    /// store created with [`Self::memory_only`].
     pub fn maybe_spill(&self) -> Result<usize, StoreError> {
         let to_spill: Vec<FrameId> = {
             let inner = self.inner.lock().expect("frame store poisoned");
+            if !inner.disk_spill_enabled {
+                return Ok(0);
+            }
             if inner.total_in_memory_bytes <= inner.spill_config.max_in_memory_bytes {
                 return Ok(0);
             }
@@ -219,7 +249,7 @@ impl FrameStore {
     {
         let (frame, spilled) = {
             let mut inner = self.inner.lock().expect("frame store poisoned");
-            if !inner.spilling.insert(id) {
+            if !inner.disk_spill_enabled || !inner.spilling.insert(id) {
                 return Ok(());
             }
             let frame = match inner.slots.get(&id) {
@@ -345,6 +375,61 @@ impl FrameStore {
             .next()
             .copied()
     }
+
+    /// The largest frame id currently retained, or `None` if the store is
+    /// empty.
+    pub fn latest_id(&self) -> Option<FrameId> {
+        self.inner
+            .lock()
+            .expect("frame store poisoned")
+            .slots
+            .keys()
+            .next_back()
+            .copied()
+    }
+
+    /// Clone the newest retained frame if its id is >= `min_id`. The newest
+    /// frame is cloned while holding the store lock, so a concurrent release
+    /// cannot make the returned id vanish between picking it and reading it.
+    /// Returns `Ok(None)` when the store holds no frame with id >= `min_id`.
+    pub fn latest_ge(&self, min_id: FrameId) -> Result<Option<Frame>, StoreError> {
+        loop {
+            let spilled_id = {
+                let inner = self.inner.lock().expect("frame store poisoned");
+                match inner.slots.iter().next_back() {
+                    None => return Ok(None),
+                    Some((id, _)) if *id < min_id => return Ok(None),
+                    Some((_, FrameSlot::InMemory(frame))) => return Ok(Some(frame.clone())),
+                    Some((id, FrameSlot::Spilled(_))) => *id,
+                }
+            };
+            self.reload_spilled(spilled_id)?;
+        }
+    }
+}
+
+/// Remove all slots with id <= `limit`, updating byte accounting and deleting
+/// any spill files. Caller holds the store lock.
+fn release_upto(inner: &mut FrameStoreInner, limit: FrameId) -> usize {
+    let to_remove: Vec<FrameId> = inner.slots.range(..=limit).map(|(id, _)| *id).collect();
+    let mut removed = 0;
+    for id in to_remove {
+        if let Some(slot) = inner.slots.remove(&id) {
+            removed += 1;
+            match slot {
+                FrameSlot::InMemory(f) => {
+                    inner.total_in_memory_bytes = inner
+                        .total_in_memory_bytes
+                        .saturating_sub(f.approx_heap_bytes());
+                }
+                FrameSlot::Spilled(sp) => {
+                    // Best-effort delete of the spill file; ignore errors.
+                    let _ = std::fs::remove_file(&sp.spill_path);
+                }
+            }
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
