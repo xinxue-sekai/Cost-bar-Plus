@@ -69,12 +69,9 @@ impl LoggingRuntime {
             )
         })?;
 
-        let effective_level = Arc::new(AtomicUsize::new(level_to_usize(override_level.unwrap_or(
-            if trace_enabled {
-                TRACE_LEVEL
-            } else {
-                DEFAULT_LEVEL
-            },
+        let effective_level = Arc::new(AtomicUsize::new(level_to_usize(select_level(
+            override_level,
+            trace_enabled,
         ))));
         let logger = SessionLogger::new(
             Arc::clone(&effective_level),
@@ -111,11 +108,7 @@ impl LoggingRuntime {
     }
 
     pub fn apply_trace_setting(&self, trace_enabled: bool) {
-        let level = self.override_level.unwrap_or(if trace_enabled {
-            TRACE_LEVEL
-        } else {
-            DEFAULT_LEVEL
-        });
+        let level = select_level(self.override_level, trace_enabled);
         self.effective_level
             .store(level_to_usize(level), Ordering::Relaxed);
     }
@@ -216,6 +209,14 @@ fn load_existing_config(config_path: PathBuf) -> Option<RulerConfig> {
         return None;
     }
     RulerConfig::load_from_path(config_path).ok()
+}
+
+fn select_level(override_level: Option<LevelFilter>, trace_enabled: bool) -> LevelFilter {
+    override_level.unwrap_or(if trace_enabled {
+        TRACE_LEVEL
+    } else {
+        DEFAULT_LEVEL
+    })
 }
 
 fn env_override_level() -> Option<LevelFilter> {

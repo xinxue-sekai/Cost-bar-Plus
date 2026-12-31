@@ -11,7 +11,7 @@ use std::{
 use crate::{commands::UiCommand, worker::SharedAppState};
 
 mod payload;
-mod protocol;
+pub(crate) mod protocol;
 mod response;
 mod server;
 

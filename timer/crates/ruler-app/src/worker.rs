@@ -178,6 +178,15 @@ impl SharedAppState {
         self.update_ui(|ui, _| ui.should_exit = true);
     }
 
+    #[must_use]
+    pub fn should_exit(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .ui
+            .should_exit
+    }
+
     pub fn set_update_notice(&self, notice: Option<UpdateNotice>) {
         self.update_ui(|ui, _| ui.update_notice = notice);
     }
@@ -272,6 +281,7 @@ impl StartupStatus {
 
 #[derive(Debug)]
 pub struct WorkerRuntime {
+    state: Arc<SharedAppState>,
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -287,11 +297,12 @@ impl WorkerRuntime {
     ) -> Result<Self, crate::app::StartupError> {
         let running = Arc::new(AtomicBool::new(true));
         let worker_running = Arc::clone(&running);
+        let thread_state = Arc::clone(&state);
         let handle = thread::Builder::new()
             .name("ruler-app-worker".to_string())
             .spawn(move || {
                 run_worker_loop(
-                    state,
+                    thread_state,
                     startup,
                     resources,
                     log_session_dir,
@@ -305,6 +316,7 @@ impl WorkerRuntime {
             })?;
 
         Ok(Self {
+            state,
             running,
             handle: Some(handle),
         })
@@ -318,7 +330,11 @@ impl WorkerRuntime {
 
 impl Drop for WorkerRuntime {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
+        // Publish the stop flag first, then cancel any in-flight calibration.
+        // `run_calibration` clears stale cancel flags before checking this
+        // flag, so a stop racing with calibration start cannot be lost.
+        self.running.store(false, Ordering::SeqCst);
+        self.state.request_cancel_calibration();
 
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -658,7 +674,7 @@ fn handle_command(
         }
         UiCommand::StartCalibration => {
             log::info!("worker command: start calibration");
-            match run_calibration(state, context) {
+            match run_calibration(state, context, running) {
                 Ok(()) => publish_running_state(state, context),
                 Err(ref error) if error == calibration::CALIBRATION_CANCELLED => {
                     log::info!("calibration cancelled by user, returning to PreCalibration");
@@ -794,8 +810,15 @@ fn send_analyzer(context: &WorkerContext, cmd: AnalyzerCommand) {
     }
 }
 
-fn run_calibration(state: &SharedAppState, context: &mut WorkerContext) -> Result<(), String> {
+fn run_calibration(
+    state: &SharedAppState,
+    context: &mut WorkerContext,
+    running: &AtomicBool,
+) -> Result<(), String> {
     let _ = state.take_cancel_calibration();
+    if !running.load(Ordering::SeqCst) {
+        return Err(calibration::CALIBRATION_CANCELLED.to_string());
+    }
     state.clear_api_frame_history();
 
     if context.pipeline.is_none() {

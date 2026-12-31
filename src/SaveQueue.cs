@@ -71,7 +71,7 @@ internal sealed class SerialSaveQueue<T>:IDisposable {
             accepting=false;
             if(!drain){discardPending=true;requests.Clear();queued.Clear();}
             stopWhenIdle=drain;
-            if(!active&&requests.Count==0){idle.Set();if(drain)stopWhenIdle=true;}
+            if(!active&&requests.Count==0){idle.Set();}
             Monitor.PulseAll(gate);
         }
         if(!WaitForIdle(timeout))return false;
@@ -92,24 +92,27 @@ internal sealed class SerialSaveQueue<T>:IDisposable {
             Exception error=null;try{save(request.Path,request.Value);}catch(Exception ex){error=ex;}
             completed.Enqueue(new SaveCompletion<T>{Id=request.Id,Path=request.Path,Value=request.Value,Error=error});
             lock(gate){
-                if(error!=null&&!discardPending){
-                    idle.Reset();
-                }
+                bool retry=error!=null&&!discardPending;
+                if(retry)idle.Reset();
                 active=false;
-                if(error!=null&&!discardPending){
+                if(retry){
                     LinkedListNode<Request> newer;
-                    if(queued.TryGetValue(request.Path,out newer)){
-                        // Keep the queued request id: its value is the newer snapshot.
-                    }else{
+                    if(!queued.TryGetValue(request.Path,out newer)){
+                        // Keep a queued newer snapshot for this path; otherwise retry the failed one.
                         newer=requests.AddFirst(request);queued[request.Path]=newer;
                     }
+                    Monitor.Wait(gate,retryDelay);
                 }
-                if(error!=null&&!discardPending)Monitor.Wait(gate,retryDelay);
                 if(requests.Count==0&&!active)idle.Set();
                 Monitor.PulseAll(gate);
             }
         }
     }
-    public void Dispose(){Stop(false,TimeSpan.FromMilliseconds(250));idle.Dispose();}
+    public void Dispose(){
+        Stop(false,TimeSpan.FromMilliseconds(250));
+        // Dispose the wait handle only once the worker has exited; after a stop
+        // timeout an in-flight write may still call idle.Set() or WaitForIdle.
+        if(worker.Join(0))idle.Dispose();
+    }
 }
 }

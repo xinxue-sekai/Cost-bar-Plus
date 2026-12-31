@@ -1,6 +1,8 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace RulerPlus {
@@ -11,9 +13,32 @@ internal sealed class MapView:Control {
     public Action<double,double> Pick;
     public Action<int,double,double> MoveVertex;
     bool dragging;int dragIndex=-1;
+    internal MapView():this(null,0,0,1,1){}
     public MapView(Control owner,int x,int y,int w,int h){
         Bounds=new Rectangle(x,y,w,h);DoubleBuffered=true;ResizeRedraw=true;
-        BackColor=Color.FromArgb(24,42,56);owner.Controls.Add(this);TabStop=false;
+        BackColor=Color.FromArgb(24,42,56);if(owner!=null)owner.Controls.Add(this);TabStop=false;
+    }
+    // Render the exact MapView painting into an opaque 160x90 RGBA buffer.
+    internal static byte[] RenderRgba(Placement mark,FieldGrid grid,string hint,int width,int height){
+        using(var view=new MapView(null,0,0,width,height)){
+            view.Bind(mark,grid,hint);
+            using(var bmp=new Bitmap(width,height,PixelFormat.Format32bppArgb)){
+                using(var g=Graphics.FromImage(bmp))view.PaintMap(g,width,height);
+                var bits=bmp.LockBits(new Rectangle(0,0,width,height),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+                try{
+                    byte[] row=new byte[width*4],rgba=new byte[width*height*4];
+                    for(int y=0;y<height;y++){
+                        Marshal.Copy(new IntPtr(bits.Scan0.ToInt64()+y*bits.Stride),row,0,width*4);
+                        int o=y*width*4;
+                        for(int x=0;x<width;x++){
+                            int i=x*4;
+                            rgba[o+i]=row[i+2];rgba[o+i+1]=row[i+1];rgba[o+i+2]=row[i];rgba[o+i+3]=255;
+                        }
+                    }
+                    return rgba;
+                }finally{bmp.UnlockBits(bits);}
+            }
+        }
     }
     public void Bind(Placement point,FieldGrid board,string hint){
         if(ReferenceEquals(mark,point)&&ReferenceEquals(grid,board)&&empty==hint)return;
@@ -26,11 +51,12 @@ internal sealed class MapView:Control {
         Invalidate();
     }
     protected override void Dispose(bool disposing){if(disposing&&image!=null){image.Dispose();image=null;}base.Dispose(disposing);}
-    internal Rectangle Fit(){
+    internal Rectangle Fit(){return Fit(Width,Height);}
+    Rectangle Fit(int width,int height){
         double ratio=mark==null?16.0/9:mark.aspect;
-        if(Width<2||Height<2||!(ratio>0.01))return new Rectangle(0,0,Math.Max(0,Width),Math.Max(0,Height));
-        int w=Math.Min(Width,Math.Max(1,(int)Math.Round(Height*ratio))),h=Math.Min(Height,Math.Max(1,(int)Math.Round(Width/ratio)));
-        return new Rectangle((Width-w)/2,(Height-h)/2,w,h);
+        if(width<2||height<2||!(ratio>0.01))return new Rectangle(0,0,Math.Max(0,width),Math.Max(0,height));
+        int w=Math.Min(width,Math.Max(1,(int)Math.Round(height*ratio))),h=Math.Min(height,Math.Max(1,(int)Math.Round(width/ratio)));
+        return new Rectangle((width-w)/2,(height-h)/2,w,h);
     }
     int VertexAt(Rectangle r,Point mouse){
         if(Corners<4||grid==null)return -1;
@@ -106,8 +132,9 @@ internal sealed class MapView:Control {
             g.FillEllipse(Brushes.White,x-.35f*r,y-.35f*r,.7f*r,.7f*r);
         }
     }
-    protected override void OnPaint(PaintEventArgs e){
-        var g=e.Graphics;var box=Fit();
+    protected override void OnPaint(PaintEventArgs e){PaintMap(e.Graphics,ClientSize.Width,ClientSize.Height);}
+    void PaintMap(Graphics g,int width,int height){
+        var box=Fit(width,height);
         float unit=Math.Max(1,Math.Min(box.Width,box.Height));
         g.Clear(Color.FromArgb(15,29,42));g.SmoothingMode=SmoothingMode.AntiAlias;
         if(image!=null){
@@ -159,7 +186,7 @@ internal sealed class MapView:Control {
         int pinSize=(int)Math.Max(8,Math.Min(22,unit/26f));
         if(mark!=null&&mark.Located)Pin(g,Project(box,mark.x,mark.y),pinSize,mark.direction);
         else if(!string.IsNullOrEmpty(empty))
-            TextRenderer.DrawText(g,empty,Style.F(Math.Max(14,Math.Min(22,(int)Math.Round(unit/24f))),true),ClientRectangle,
+            TextRenderer.DrawText(g,empty,Style.F(Math.Max(14,Math.Min(22,(int)Math.Round(unit/24f))),true),new Rectangle(0,0,width,height),
                 Color.FromArgb(179,208,217),TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
     }
 }

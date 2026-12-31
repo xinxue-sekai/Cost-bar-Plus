@@ -106,7 +106,7 @@ internal sealed class RunFile {
         if(file.events==null||file.events.Count>10000)throw new InvalidDataException("无效时间轴");
         if(BattleWatch.Caption(file.result)=="")file.result=file.ended_at=null;
         if(file.grid!=null&&!file.grid.Valid())file.grid=null;
-        if(file.grid==null||!file.grid.paused||file.mapPhoto!=null&&file.mapPhoto.Length>415000)file.mapPhoto=null;
+        if(file.grid==null||!file.grid.paused||file.mapPhoto!=null&&file.mapPhoto.Length>MapFrame.CalibrationChars)file.mapPhoto=null;
         int i=0;
         foreach(var e in file.events){
             if(e==null||e.elapsed_frames<0||e.elapsed_frames>9999999||string.IsNullOrWhiteSpace(e.@operator)

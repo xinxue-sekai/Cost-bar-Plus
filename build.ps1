@@ -19,8 +19,11 @@ if (!(Get-Command cargo.exe -ErrorAction SilentlyContinue)) { throw 'Install sta
 $root = $PSScriptRoot
 $timer = Join-Path $root 'timer'
 $build = Join-Path $root 'build'
-$variant = if ($OcrSource) { 'Cost-bar-Plus-local' } else { 'Cost-bar-Plus' }
+$variant = if ($OcrSource) { 'Cost-bar-Plus-WinForms-local' } else { 'Cost-bar-Plus-WinForms' }
 $dist = Join-Path $root "dist\$variant"
+if (Test-Path -LiteralPath "$dist\ruler-timer.exe") {
+    throw "Output directory $dist contains legacy ruler-timer.exe. Refusing to mix or delete old files; move the old directory away first."
+}
 $target = if ($env:CARGO_TARGET_DIR) {
     $configuredTarget = $env:CARGO_TARGET_DIR
     if (![IO.Path]::IsPathRooted($configuredTarget)) { $configuredTarget = Join-Path $timer $configuredTarget }
@@ -46,11 +49,15 @@ function Invoke-TimerBuild {
             $old[$name] = [Environment]::GetEnvironmentVariable($name)
             [Environment]::SetEnvironmentVariable($name,$settings[$name])
         }
-        & cargo.exe build @options -p ruler-app --bin ruler-app
+        & cargo.exe build @options -p ruler-app --lib
         if ($LASTEXITCODE) { throw 'Rust compilation failed.' }
+        $timerDll = Join-Path $target 'release\ruler_timer.dll'
+        if (!(Test-Path -LiteralPath $timerDll)) { throw "Rust timer library not found: $timerDll" }
         if ($RustTests) {
-            & cargo.exe test @options -p ruler-app -p ruler-core -- --test-threads=1
-            if ($LASTEXITCODE) { throw 'Rust tests failed.' }
+            & cargo.exe test @options -p ruler-app --lib -- --test-threads=1
+            if ($LASTEXITCODE) { throw 'Rust library tests failed.' }
+            & cargo.exe test @options -p ruler-core -- --test-threads=1
+            if ($LASTEXITCODE) { throw 'Rust core tests failed.' }
         }
     } finally {
         foreach ($name in $old.Keys) { [Environment]::SetEnvironmentVariable($name,$old[$name]) }
@@ -62,13 +69,16 @@ function Invoke-DesktopChecks {
     $testDir = Join-Path $build "tests-$variant"
     New-Item -ItemType Directory -Path $testDir -Force | Out-Null
     # Isolate any UI state, scratch files and settings from an existing installation.
-    foreach ($item in 'fonts','icons','maa_resource','FastRec.dll') {
+    foreach ($item in 'fonts','icons','maa_resource','FastRec.dll','ruler_timer.dll') {
         Copy-Item -LiteralPath "$dist\$item" -Destination $testDir -Recurse -Force
     }
     $cases = @()
     if ($Test) {
         $cases += @('BurstTests','CardIdentityTests','SkillEdgeTests','DeploymentTests',
-            'MapTests','Tests','BattleTests','ResultVisionTests','SaveQueueTests')
+            'MapTests','Tests','BattleTests','ResultVisionTests','SaveQueueTests','HudTests')
+        foreach ($extra in 'ConnectionTests','TimerCoreTests') {
+            if (Test-Path -LiteralPath "$root\tests\$extra.cs") { $cases += $extra }
+        }
     }
     if ($UiTests) { $cases += @('ControlTests','UITests') }
     foreach ($case in $cases) {
@@ -86,13 +96,18 @@ function Invoke-DesktopChecks {
         }
         if ($case -eq 'ResultVisionTests') { $params.ArgumentList = 'maa_resource' }
         $process = Start-Process @params
+        $null = $process.Handle
         if (!$process.WaitForExit(90000)) {
             $process.Kill()
+            $process.WaitForExit()
             throw "Test timeout: $case"
         }
-        if ($process.ExitCode) {
+        $process.WaitForExit()
+        $process.Refresh()
+        $exitCode = $process.ExitCode
+        if ($null -eq $exitCode -or $exitCode -ne 0) {
             Get-Content "$testDir\$case.txt","$testDir\$case.err" -Encoding UTF8
-            throw "Test failed: $case"
+            throw "Test failed: $case (exit code $exitCode)"
         }
         Write-Host "PASS $case"
     }
@@ -109,9 +124,10 @@ try {
     if ($LASTEXITCODE) { throw 'WinForms build failed.' }
     Invoke-TimerBuild
     Copy-Item -LiteralPath "$build\FastRec.dll","$build\ruler-app.exe" -Destination $dist -Force
-    Copy-Item -LiteralPath "$target\release\ruler-app.exe" -Destination "$dist\ruler-timer.exe" -Force
+    Copy-Item -LiteralPath "$target\release\ruler_timer.dll" -Destination $dist -Force
     Copy-Item -LiteralPath "$root\LICENSE","$root\THIRD_PARTY.md","$root\docs\使用说明.md","$root\assets\OBS-clock.html" -Destination $dist -Force
     Copy-Item -LiteralPath "$timer\icons","$timer\LICENSES" -Destination $dist -Recurse -Force
+    if (!(Test-Path -LiteralPath "$dist\icons\timer-galaxy.png")) { throw 'Missing icons\timer-galaxy.png in output.' }
     Copy-Item -Path "$fonts\*.ttf","$fonts\*.txt" -Destination "$dist\fonts" -Force
     Copy-Item -Path "$timer\ruler\locales\*.json" -Destination "$dist\timer-locales" -Force
     if (!(Test-Path -LiteralPath "$dist\config.json")) {
@@ -121,7 +137,7 @@ try {
         Copy-Item -LiteralPath "$root\assets\calibration\standard_30f.json" -Destination "$dist\calibration"
     }
     if ($Test -or $UiTests) { Invoke-DesktopChecks }
-    Write-Host "Build OK: $dist\ruler-app.exe"
+    Write-Host "Build OK: $dist\ruler-app.exe (+ ruler_timer.dll)"
 } finally {
     Pop-Location
 }

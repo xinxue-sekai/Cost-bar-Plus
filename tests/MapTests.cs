@@ -166,6 +166,14 @@ class MapTests {
         Test(run.events.Count==1,"one drop coalesces a duplicate");
         var b2=a.Clone();b2.placement.Mark(.8,.65);run.Add(b2);
         Test(run.events.Count==2,"same unit same frame different tile kept");
+        Test(MapFrame.ThumbnailBytes==125000&&MapFrame.CalibrationBytes==310000&&
+            MapFrame.ThumbnailChars==170000&&MapFrame.CalibrationChars==415000,
+            "image limits keep separate byte and encoded-character thresholds");
+        var photoEdge=new Placement{photo="/9j/"+new string('A',169996)};
+        var photoOver=new Placement{photo="/9j/"+new string('A',169997)};
+        photoEdge.Check();photoOver.Check();
+        Test(photoEdge.photo!=null&&photoOver.photo==null,"placement keeps 170000 encoded chars and rejects one more");
+        Test(MapFrame.Decode(new string('A',415001))==null,"map photo decoder rejects over 415000 encoded chars");
         var refFile=run.Reference();refFile.events[0].placement.direction="left";refFile.grid.u[0]=.35;
         Test(a.placement.direction=="right"&&run.grid.u[0]==.28,"detached reference and grid");
         var path=Path.Combine(Path.GetTempPath(),"ruler-"+Guid.NewGuid().ToString("N")+".json");

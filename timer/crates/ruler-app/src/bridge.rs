@@ -1,30 +1,20 @@
-//! Private pull channel for the companion. No pixel processing on the analyzer thread.
-use crate::worker::SharedAppState;
+//! In-process pull channel for the companion. The host calls [`reset`] once,
+//! then [`poll`] with a request byte and reusable buffers. No pipe, no thread
+//! and no pixel processing on the analyzer thread.
 use ruler_core::{
     analysis::scanner::{BattleState, PixelFormat},
     pipeline::frame::{bytes_per_pixel, Frame},
 };
 use std::{
-    fs::OpenOptions,
-    io::{self, Read, Write},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
 static LINK: OnceLock<Mutex<Live>> = OnceLock::new();
 static RECORD: AtomicBool = AtomicBool::new(false);
-static SHOW: AtomicBool = AtomicBool::new(false);
-pub fn show() {
-    SHOW.store(true, Ordering::Release);
-}
-pub fn connected() -> bool {
-    LINK.get().is_some()
-}
-pub fn enabled() -> bool {
-    RECORD.load(Ordering::Acquire)
-}
+static PREV: AtomicI32 = AtomicI32::new(0);
 #[derive(Default, Clone)]
 struct Live {
     frame: Option<Frame>,
@@ -46,8 +36,26 @@ struct Live {
     phase: i32,
     active: bool,
 }
+fn live() -> &'static Mutex<Live> {
+    LINK.get_or_init(|| Mutex::new(Live::default()))
+}
+fn lock_live() -> std::sync::MutexGuard<'static, Live> {
+    live()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+pub fn enabled() -> bool {
+    RECORD.load(Ordering::Acquire)
+}
+/// Reset the shared live state, the previous burst frame id and RECORD, and
+/// drop all retained frame references. Called by the host before polling.
+pub fn reset() {
+    *lock_live() = Live::default();
+    PREV.store(0, Ordering::Release);
+    RECORD.store(false, Ordering::Release);
+}
 pub fn publish(frame: &Frame, state: BattleState, elapsed: i32, logical: Option<i32>, total: i32) {
-    let Some(link) = LINK.get() else { return };
+    let link = live();
     let mut v = link.lock().unwrap();
     let now = Instant::now();
     let begin = state == BattleState::BattleBegin;
@@ -173,23 +181,6 @@ fn blackout(frame: &Frame) -> bool {
     }
     true
 }
-pub fn start(state: Arc<SharedAppState>) {
-    let Ok(key) = std::env::var("ACBR_CLIENT_PIPE") else {
-        return;
-    };
-    if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return;
-    }
-    let _ = LINK.set(Mutex::new(Live::default()));
-    std::thread::spawn(move || {
-        let path = format!(r"\\.\pipe\ACBR-{key}");
-        if let Ok(pipe) = OpenOptions::new().read(true).write(true).open(path) {
-            let _ = serve(pipe);
-        }
-        RECORD.store(false, Ordering::Release);
-        state.request_exit();
-    });
-}
 fn dimensions(w: i32, h: i32) -> (i32, i32) {
     if w < 300 || h < 180 || w > 16384 || h > 8192 {
         return (0, 0);
@@ -208,116 +199,104 @@ fn interaction_phase(state: BattleState) -> i32 {
         _ => 0,
     }
 }
-fn serve(mut channel: std::fs::File) -> io::Result<()> {
-    let mut pixels = Vec::new();
-    let mut prev = 0;
-    loop {
-        let mut req = [0u8];
-        channel.read_exact(&mut req)?;
-        if req[0] == b'Q' {
-            return Ok(());
+/// Produce one response for a C/S/E/D/M/P/R request. `header` receives the
+/// original 12 i32 header; `pixels` receives at most `dw * dh * 4` bytes
+/// written directly into the caller's reusable buffer (no intermediate copy).
+pub fn poll(req: u8, header: &mut [i32; 12], pixels: &mut [u8]) -> Result<(), String> {
+    if !matches!(req, b'C' | b'S' | b'E' | b'D' | b'M' | b'P' | b'R') {
+        return Err(format!("unsupported request byte 0x{:02x}", req));
+    }
+    // S requests one clean game image for map calibration. It uses the
+    // same game capture, independent of the recording and desktop focus.
+    let snapshot = req == b'S';
+    let result = req == b'E';
+    // D is used sparingly during a card drag. Gadgets may have no blue HP badge.
+    let drag = req == b'D';
+    let phase_aware = matches!(req, b'D' | b'M' | b'P' | b'S');
+    let burst = drag || matches!(req, b'B' | b'M');
+    let recording = result || snapshot || burst || matches!(req, b'F' | b'R' | b'P');
+    RECORD.store(recording, Ordering::Release);
+    let mut age = 0i32;
+    let v = {
+        let mut live = lock_live();
+        if !recording {
+            live.frame = None;
         }
-        // S requests one clean game image for map calibration. It uses the
-        // same game capture, independent of the recording and desktop focus.
-        let snapshot = req[0] == b'S';
-        let result = req[0] == b'E';
-        // D is used sparingly during a card drag. Gadgets may have no blue HP badge.
-        let drag = req[0] == b'D';
-        let phase_aware = matches!(req[0], b'D' | b'M' | b'P' | b'S');
-        let burst = drag || matches!(req[0], b'B' | b'M');
-        let recording = result || snapshot || burst || matches!(req[0], b'F' | b'R' | b'P');
-        RECORD.store(recording, Ordering::Release);
-        let mut age = 0;
-        let v = {
-            let mut live = LINK.get().unwrap().lock().unwrap();
-            if !recording {
-                live.frame = None;
+        if !result {
+            live.burst = burst;
+        }
+        if !burst && !result {
+            live.pending.clear();
+        }
+        let mut v = live.clone();
+        if burst {
+            while let Some((at, id, phase, frame)) = live.pending.pop_front() {
+                if id != PREV.load(Ordering::Relaxed) && at.elapsed() < Duration::from_millis(115) {
+                    v.frame = Some(frame);
+                    v.id = id;
+                    v.phase = phase;
+                    v.updated = Some(at);
+                    break;
+                }
             }
+            age = v
+                .updated
+                .map(|at| at.elapsed().as_millis().min(750) as i32)
+                .unwrap_or(0);
+        }
+        v
+    };
+    let fresh = v
+        .updated
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(750));
+    let active = fresh && v.active;
+    let (w, h) = dimensions(v.w, v.h);
+    // -1 = no new sample, 0 = fresh negative observation, positive = image size.
+    let mut len = -1i32;
+    if (active || (result && fresh))
+        && w > 0
+        && (result || snapshot || ((burst || req == b'P') && PREV.load(Ordering::Relaxed) != v.id))
+    {
+        if let Some(frame) = v.frame.as_ref() {
+            len = sample(frame, w as usize, h as usize, pixels, drag || snapshot || result)?;
             if !result {
-                live.burst = burst;
+                PREV.store(v.id, Ordering::Relaxed);
             }
-            if !burst && !result {
-                live.pending.clear();
-            }
-            let mut v = live.clone();
-            if burst {
-                while let Some((at, id, phase, frame)) = live.pending.pop_front() {
-                    if id != prev && at.elapsed() < Duration::from_millis(115) {
-                        v.frame = Some(frame);
-                        v.id = id;
-                        v.phase = phase;
-                        v.updated = Some(at);
-                        break;
-                    }
-                }
-                age = v
-                    .updated
-                    .map(|at| at.elapsed().as_millis().min(750) as i32)
-                    .unwrap_or(0);
-            }
-            v
-        };
-        let fresh = v
-            .updated
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(750));
-        let active = fresh && v.active;
-        let (w, h) = dimensions(v.w, v.h);
-        pixels.clear();
-        // -1 = no new sample, 0 = fresh negative observation, positive = image size.
-        let mut len = -1;
-        if (active || (result && fresh))
-            && w > 0
-            && (result || snapshot || ((burst || matches!(req[0], b'F' | b'P')) && prev != v.id))
-        {
-            if let Some(frame) = v.frame.as_ref() {
-                sample(
-                    frame,
-                    w as usize,
-                    h as usize,
-                    &mut pixels,
-                    drag || snapshot || result,
-                );
-                if !result {
-                    prev = v.id;
-                }
-                len = pixels.len() as i32;
-            }
-        }
-        let fields = [
-            0x33524341,
-            v.elapsed,
-            v.logical,
-            v.total,
-            w,
-            h,
-            if burst { age } else { v.id },
-            v.session,
-            active as i32,
-            fresh as i32,
-            SHOW.swap(false, Ordering::AcqRel) as i32
-                | v.hints
-                | if phase_aware { v.phase } else { 0 },
-            len,
-        ];
-        let mut header = [0u8; 48];
-        for (i, n) in fields.iter().enumerate() {
-            header[i * 4..i * 4 + 4].copy_from_slice(&n.to_le_bytes())
-        }
-        channel.write_all(&header)?;
-        if len > 0 {
-            channel.write_all(&pixels)?;
         }
     }
+    let flags = v.hints | if phase_aware { v.phase } else { 0 };
+    *header = [
+        0x33524341,
+        v.elapsed,
+        v.logical,
+        v.total,
+        w,
+        h,
+        if burst { age } else { v.id },
+        v.session,
+        active as i32,
+        fresh as i32,
+        flags,
+        len,
+    ];
+    Ok(())
 }
 // Input is bottom-up. Reject frames without an HP badge before resampling.
-fn sample(frame: &Frame, dw: usize, dh: usize, buf: &mut Vec<u8>, drag: bool) {
+// Returns the number of bytes written into `buf` (0 = gated out, no write).
+fn sample(
+    frame: &Frame,
+    dw: usize,
+    dh: usize,
+    buf: &mut [u8],
+    drag: bool,
+) -> Result<i32, String> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let step = bytes_per_pixel(frame.format) as usize;
     let rgb = frame.format == PixelFormat::Rgba;
     let (red, blue) = if rgb { (0, 2) } else { (2, 0) };
     let src = frame.data.as_slice();
     if src.len() < w * h * step {
-        return;
+        return Ok(0);
     }
     let s = (h as f64 / 580.).min(w as f64 / 1031.);
     let stride = (s * 3.).round().max(1.) as usize;
@@ -343,9 +322,15 @@ fn sample(frame: &Frame, dw: usize, dh: usize, buf: &mut Vec<u8>, drag: bool) {
         }
     }
     if !drag && hits < 14 {
-        return;
+        return Ok(0);
     }
-    buf.resize(dw * dh * 4, 0);
+    let total = dw
+        .checked_mul(dh)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "sample size overflow".to_string())?;
+    if buf.len() < total {
+        return Err("pixels buffer too small".to_string());
+    }
     let sx = ((w as u64) << 20) / dw as u64;
     for y in 0..dh {
         let row = (h - 1 - (y * h + h / 2) / dh) * w * step;
@@ -362,6 +347,7 @@ fn sample(frame: &Frame, dw: usize, dh: usize, buf: &mut Vec<u8>, drag: bool) {
             d[3] = 255;
         }
     }
+    Ok(total as i32)
 }
 
 #[cfg(test)]
@@ -394,29 +380,59 @@ mod tests {
             data: Arc::new(data),
         }
     }
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    fn test_reset() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset();
+        guard
+    }
     #[test]
     fn bridge_rejects_empty_and_normalizes_all_backends() {
         let (w, h) = dimensions(1920, 1080);
         assert_eq!((w, h), (1280, 720));
-        let mut out = vec![];
+        let mut out = vec![0u8; 1280 * 720 * 4];
         for fmt in [PixelFormat::Rgba, PixelFormat::Bgra, PixelFormat::Bgr] {
-            out.clear();
-            sample(&panel(fmt, false), 1280, 720, &mut out, false);
-            assert!(out.is_empty());
-            sample(&panel(fmt, false), 1280, 720, &mut out, true);
-            assert_eq!(out.len(), 1280 * 720 * 4);
-            out.clear();
-            sample(&panel(fmt, true), 1280, 720, &mut out, false);
-            assert_eq!(out.len(), 1280 * 720 * 4);
+            out.fill(0);
+            assert_eq!(
+                sample(&panel(fmt, false), 1280, 720, &mut out, false).unwrap(),
+                0
+            );
+            assert!(out.iter().all(|&b| b == 0), "gated frame writes nothing");
+            assert_eq!(
+                sample(&panel(fmt, false), 1280, 720, &mut out, true).unwrap(),
+                1280 * 720 * 4
+            );
+            out.fill(0);
+            assert_eq!(
+                sample(&panel(fmt, true), 1280, 720, &mut out, false).unwrap(),
+                1280 * 720 * 4
+            );
             let i = (242 * 1280 + 400) * 4;
             assert_eq!(&out[i..i + 3], &[200, 125, 0]);
+            assert_eq!(out[i + 3], 255);
         }
     }
     #[test]
     fn manual_snapshot_bypasses_panel_gate() {
-        let mut out = Vec::new();
-        sample(&panel(PixelFormat::Bgra, false), 1280, 720, &mut out, true);
-        assert_eq!(out.len(), 1280 * 720 * 4);
+        let mut out = vec![0u8; 1280 * 720 * 4];
+        assert_eq!(
+            sample(&panel(PixelFormat::Bgra, false), 1280, 720, &mut out, true).unwrap(),
+            1280 * 720 * 4
+        );
+    }
+    #[test]
+    fn sample_rejects_short_output_buffer_without_panic() {
+        let mut small = [0u8; 16];
+        assert!(sample(
+            &panel(PixelFormat::Bgra, false),
+            1280,
+            720,
+            &mut small,
+            true
+        )
+        .is_err());
     }
     #[test]
     fn distinguishing_card_aim_and_confirmed_return() {
@@ -450,41 +466,126 @@ mod tests {
         assert!(!blackout(&f));
     }
     #[test]
+    fn reset_clears_live_record_and_previous_sample() {
+        let _guard = test_reset();
+        let f = panel(PixelFormat::Bgra, false);
+        RECORD.store(true, Ordering::Release);
+        publish(&f, BattleState::OneXRunning, 12, Some(3), 30);
+        {
+            let v = lock_live();
+            assert!(v.active && v.frame.is_some() && v.session == 1 && v.id == 1);
+            PREV.store(1, Ordering::Release);
+        }
+        reset();
+        let v = lock_live();
+        assert!(!v.active && !v.burst && v.frame.is_none() && v.pending.is_empty());
+        assert_eq!(v.session, 0);
+        assert_eq!(v.id, 0);
+        assert_eq!(v.elapsed, 0);
+        drop(v);
+        assert_eq!(PREV.load(Ordering::Acquire), 0);
+        assert!(!enabled());
+    }
+    #[test]
+    fn poll_returns_header_semantics_and_avoids_duplicate_frames() {
+        let _guard = test_reset();
+        let f = panel(PixelFormat::Bgra, true);
+        RECORD.store(true, Ordering::Release);
+        publish(&f, BattleState::OneXRunning, 90, Some(5), 31);
+        let mut header = [0i32; 12];
+        let mut pixels = vec![0u8; 1280 * 720 * 4];
+        poll(b'P', &mut header, &mut pixels).unwrap();
+        assert_eq!(header[0], 0x33524341);
+        assert_eq!(&header[1..6], &[90, 5, 31, 1280, 720]);
+        assert_eq!(header[6], 1);
+        assert_eq!(header[7], 1);
+        assert_eq!(header[8], 1);
+        assert_eq!(header[9], 1);
+        assert_eq!(header[10] & 496, 64);
+        assert_eq!(header[10] & 14, 8);
+        assert_eq!(header[11], 1280 * 720 * 4);
+        // Same frame id on the next P poll: header still fresh, no new pixels.
+        pixels.fill(7);
+        poll(b'P', &mut header, &mut pixels).unwrap();
+        assert_eq!(header[11], -1);
+        assert!(pixels.iter().all(|&b| b == 7));
+        // S bypasses the previous-frame gate for map calibration.
+        poll(b'S', &mut header, &mut pixels).unwrap();
+        assert_eq!(header[11], 1280 * 720 * 4);
+        // C is a clock-only request: drops the retained frame and clears RECORD.
+        poll(b'C', &mut header, &mut pixels).unwrap();
+        assert_eq!(header[11], -1);
+        assert!(!enabled());
+        assert!(lock_live().frame.is_none());
+        // U (merged HUD) and Q (pipe quit) are not part of the local protocol.
+        assert!(poll(b'U', &mut header, &mut pixels).is_err());
+        assert!(poll(b'Q', &mut header, &mut pixels).is_err());
+    }
+    #[test]
+    fn burst_queue_is_bounded_and_replayed_once() {
+        let _guard = test_reset();
+        let f = panel(PixelFormat::Bgra, true);
+        RECORD.store(true, Ordering::Release);
+        publish(&f, BattleState::OneXRunning, 90, Some(5), 31);
+        let mut header = [0i32; 12];
+        let mut pixels = vec![0u8; 1280 * 720 * 4];
+        poll(b'P', &mut header, &mut pixels).unwrap();
+        assert_eq!(header[11], 1280 * 720 * 4);
+        // M switches the live state into burst mode; no pending frame yet.
+        poll(b'M', &mut header, &mut pixels).unwrap();
+        assert_eq!(header[11], -1);
+        for _ in 0..10 {
+            publish(&f, BattleState::OneXRunning, 90, Some(5), 31);
+        }
+        assert_eq!(lock_live().pending.len(), 4);
+        poll(b'M', &mut header, &mut pixels).unwrap();
+        assert_eq!(header[11], 1280 * 720 * 4);
+        assert!(header[6] >= 0, "burst reads report sample age");
+        assert!(header[6] < 750);
+        // Remaining queued ids replay once each, then the queue is empty.
+        for _ in 0..3 {
+            poll(b'M', &mut header, &mut pixels).unwrap();
+            assert_eq!(header[11], 1280 * 720 * 4);
+        }
+        poll(b'M', &mut header, &mut pixels).unwrap();
+        assert_eq!(header[11], -1);
+    }
+    #[test]
     fn bridge_clock_only_no_pixels_and_stable_session() {
-        LINK.set(Mutex::new(Live::default())).ok().unwrap();
+        let _guard = test_reset();
         let f = panel(PixelFormat::Rgba, false);
         publish(&f, BattleState::OneXRunning, 90, Some(5), 31);
         {
-            let v = LINK.get().unwrap().lock().unwrap();
+            let v = lock_live();
             assert!(v.active && v.frame.is_none() && v.session == 1 && v.elapsed == 90);
         }
         RECORD.store(true, Ordering::Release);
-        LINK.get().unwrap().lock().unwrap().burst = true;
+        lock_live().burst = true;
         for _ in 0..8 {
             publish(&f, BattleState::OneXRunning, 90, Some(5), 31);
         }
-        assert_eq!(LINK.get().unwrap().lock().unwrap().pending.len(), 4);
+        assert_eq!(lock_live().pending.len(), 4);
         publish(&f, BattleState::AdjustingOperatorFacing, 91, None, 31);
         publish(&f, BattleState::NotInBattle, 91, None, 31);
         {
-            let v = LINK.get().unwrap().lock().unwrap();
+            let v = lock_live();
             assert!(v.active && v.frame.is_some() && v.session == 1);
         }
-        LINK.get().unwrap().lock().unwrap().last = Some(Instant::now() - Duration::from_secs(12));
+        lock_live().last = Some(Instant::now() - Duration::from_secs(12));
         publish(&f, BattleState::NotInBattle, 90, None, 31);
         {
-            let v = LINK.get().unwrap().lock().unwrap();
+            let v = lock_live();
             assert!(!v.active && v.frame.is_some() && v.hints & 16 != 0);
         }
         publish(&f, BattleState::TwoXPaused, 90, None, 31);
-        assert_eq!(LINK.get().unwrap().lock().unwrap().session, 1);
+        assert_eq!(lock_live().session, 1);
         publish(&f, BattleState::BattleBegin, 0, None, 30);
         publish(&f, BattleState::BattleBegin, 0, None, 30);
-        assert_eq!(LINK.get().unwrap().lock().unwrap().session, 2);
+        assert_eq!(lock_live().session, 2);
         publish(&f, BattleState::OneXRunning, 4, None, 30);
         RECORD.store(false, Ordering::Release);
         publish(&f, BattleState::BattleBegin, 0, None, 30);
-        let v = LINK.get().unwrap().lock().unwrap();
+        let v = lock_live();
         assert!(v.active && v.frame.is_none() && v.session == 3 && v.pending.is_empty());
     }
 }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -48,7 +48,7 @@ static class Program {
 }
 static class Style {
     public static Color Ink=Color.FromArgb(26,39,57),Sub=Color.FromArgb(77,97,120),Tint=Color.FromArgb(237,243,249),
-        Accent=Color.FromArgb(0,111,106),Warn=Color.FromArgb(174,80,7),Blue=Color.FromArgb(28,89,161);
+        Accent=Color.FromArgb(0,111,106),Teal=Color.FromArgb(0,115,108),Warn=Color.FromArgb(174,80,7),Blue=Color.FromArgb(28,89,161);
     public static Font F(float size,bool bold=false){return Typeface.Get(size,bold);}
     public static Label Text(Control parent,string txt,int x,int y,int w,int h,float size,Color color,bool bold=false){
         var lab=new Label{Text=txt,Bounds=new Rectangle(x,y,w,h),ForeColor=color,Font=F(size,bold),
@@ -208,45 +208,7 @@ sealed class EditBox : Form {
         row.review=false;row.source="手动";row.detail="已人工确认";row.linked=true;DialogResult=DialogResult.OK;
     }
 }
-sealed class Mini : Form {
-    Label status,cue,tail,info,backLabel;MapView map;
-    [DllImport("user32.dll")] static extern bool ReleaseCapture();
-    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
-    public Mini(Action back){
-        FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;
-        BackColor=Color.FromArgb(19,33,47);Opacity=.98;ClientSize=new Size(544,126);
-        StartPosition=FormStartPosition.Manual;
-        map=new MapView(this,9,9,187,108);
-        status=Style.Text(this,"",208,3,281,23,13,Color.FromArgb(122,226,211),true);
-        cue=Style.Text(this,"",207,26,328,39,19,Color.White,true);
-        info=Style.Text(this,"",208,63,329,28,17,Color.FromArgb(131,239,219),true);
-        tail=Style.Text(this,"",208,91,330,27,13,Color.FromArgb(192,211,223));
-        backLabel=Style.Text(this,"展开",495,3,48,24,13,Color.White,true);
-        backLabel.Cursor=Cursors.Hand;backLabel.Click+=delegate{back();};
-        foreach(Control c in new Control[]{this,status,cue,info,tail,map}){
-            c.Cursor=Cursors.SizeAll;
-            c.MouseDown+=delegate(object sender,MouseEventArgs a){
-                if(a.Button==MouseButtons.Left){ReleaseCapture();SendMessage(Handle,0xA1,(IntPtr)2,IntPtr.Zero);}
-                if(a.Button==MouseButtons.Right)back();
-            };
-        }
-        FormClosing+=delegate(object sender,FormClosingEventArgs a){if(a.CloseReason==CloseReason.UserClosing){a.Cancel=true;back();}};
-    }
-    public void PaintInfo(string top,string next,string sub,Color color,Placement p,FieldGrid grid,string location){
-        bool show=p!=null;
-        if(map.Visible!=show||status.Left!=(show?208:14)){
-            map.Visible=show;
-            int x=show?208:14;
-            foreach(var l in new[]{status,cue,info,tail}){l.Left=x;l.Width=(l==status?487:534)-x;}
-        }
-        map.Bind(p,grid,"未定位");
-        status.Text=top;cue.Text=next;cue.ForeColor=color;
-        cue.Font=Style.F(next.Length>24&&show?16:19,true);
-        info.Text=location;tail.Text=sub;info.Visible=show;
-        cue.Top=show?26:32;tail.Top=show?91:78;
-    }
-}
-sealed class Dashboard:Form {
+sealed partial class Dashboard:Form {
     readonly Engine engine=new Engine();
     readonly System.Windows.Forms.Timer tick=new System.Windows.Forms.Timer{Interval=64};
     readonly bool layout;
@@ -264,7 +226,11 @@ sealed class Dashboard:Form {
     string lastSaved="";
     Label connection,mode,next,stats,footer,clock,refLabel;
     DataGridView list;
-    Mini mini;Button launch,disable,saveRef;
+    Button launch,disable,saveRef;
+    TimerOverlay overlay;
+    bool floatWaiting,floatLaunched,floatWaitWindow,reselectPending;int floatMode,floatIgnoredConnection;long floatDeadline;
+    const int FloatWaitMs=15000;
+    ContextMenuStrip floatMenu;
     Button toggle,calibrate,freeze;bool refreshing;
     FieldGrid earlyGrid;Placement earlyMap;int earlyGen=-1;long pendingPhoto;
     Label nextPlace,previewText,previewTitle;MapView nextMap,selectedMap;CheckBox keep;
@@ -315,21 +281,30 @@ sealed class Dashboard:Form {
         tray=new NotifyIcon{ContextMenuStrip=menu};
         tray.MouseClick+=delegate(object s,MouseEventArgs e){if(e.Button==MouseButtons.Left)Expand();};
     }
+    void ReleaseResources(){
+        if(floatMenu!=null){floatMenu.Dispose();floatMenu=null;}
+        if(tray==null)return;
+        tray.Visible=false;
+        if(tray.Icon!=null)tray.Icon.Dispose();
+        if(tray.ContextMenuStrip!=null)tray.ContextMenuStrip.Dispose();
+        tray.Dispose();tray=null;
+    }
     readonly bool historyMode,quick;
     public Dashboard(bool test,bool history,bool auto){
         historyMode=history;quick=auto;
         Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);layout=test;Text="明日方舟费用尺  ·  操作记录";Font=Style.F(15);BackColor=Color.White;
         StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.Sizable;
-        AutoScaleMode=AutoScaleMode.Dpi;ClientSize=new Size(1040,700);MaximizeBox=true;MinimizeBox=true;
-        MinimumSize=new Size(1000,720);
-        var head=new Panel{Bounds=new Rectangle(0,0,1040,76),BackColor=Style.Ink,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right};Controls.Add(head);
-        Style.Text(head,"战斗记录",22,8,315,34,22,Color.White,true);
+        AutoScaleMode=AutoScaleMode.None;float startScale=InitialDpiScale();
+        ClientSize=new Size(ScaleInt(1040f,startScale),ScaleInt(700f,startScale));MaximizeBox=true;MinimizeBox=true;
+        MinimumSize=new Size(ScaleInt(1000f,startScale),ScaleInt(720f,startScale));
+        head=new Panel{Bounds=new Rectangle(0,0,1040,76),BackColor=Style.Ink,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right};Controls.Add(head);
+        title=Style.Text(head,"战斗记录",22,8,315,34,22,Color.White,true);
         connection=Style.Text(head,"正在连接本机费用尺…",23,40,732,29,15,Color.FromArgb(192,213,231));
         connection.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
         clock=Style.Text(head,"--:--:--",771,8,245,58,32,Color.FromArgb(130,228,216),true);
         clock.TextAlign=ContentAlignment.MiddleRight;clock.Font=Typeface.Get(40,false,true);
         clock.Anchor=AnchorStyles.Top|AnchorStyles.Right;
-        var strip=new Panel{Bounds=new Rectangle(0,76,1040,134),BackColor=Style.Tint,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right};Controls.Add(strip);
+        strip=new Panel{Bounds=new Rectangle(0,76,1040,134),BackColor=Style.Tint,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right};Controls.Add(strip);
         nextMap=new MapView(strip,23,11,200,112);
         refLabel=Style.Text(strip,"下一步",240,8,506,24,14,Style.Sub,true);
         refLabel.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
@@ -339,7 +314,8 @@ sealed class Dashboard:Form {
         nextPlace.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
         disable=Style.Btn(strip,"停用提示",762,45,116,44,DisableReference);
         disable.Anchor=AnchorStyles.Top|AnchorStyles.Right;
-        var compact=Style.Btn(strip,"悬浮模式",890,45,126,44,()=>Compact(),true);
+        compact=Style.Btn(strip,"悬浮模式",890,45,126,44,delegate{},true);
+        compact.Click+=delegate{ShowFloatMenu(compact);};
         compact.Anchor=AnchorStyles.Top|AnchorStyles.Right;
         toggle=Style.Btn(this,"开启记录",23,218,128,42,()=>SetRecording(!engine.Recording,true),true);
         toggle.Anchor=AnchorStyles.Top|AnchorStyles.Left;
@@ -377,7 +353,7 @@ sealed class Dashboard:Form {
         list.Columns[4].DefaultCellStyle.Font=Style.F(14);
         list.Columns[5].DefaultCellStyle.Font=Style.F(15,true);
         Controls.Add(list);
-        var side=new Panel{Bounds=new Rectangle(770,276,246,264),BackColor=Style.Tint,Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Right};Controls.Add(side);
+        side=new Panel{Bounds=new Rectangle(770,276,246,264),BackColor=Style.Tint,Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Right};Controls.Add(side);
         previewTitle=Style.Text(side,"部署位置",10,4,226,30,15,Style.Ink,true);
         selectedMap=new MapView(side,10,38,226,130){Cursor=Cursors.Hand,Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right};
         selectedMap.Click+=delegate{if(Selected()==null&&earlyMap!=null)EditBoard(earlyMap,earlyGen);else Edit(false);};
@@ -388,39 +364,49 @@ sealed class Dashboard:Form {
         calibrate=Style.Btn(side,"用部署图",136,214,101,38,Calibrate);
         calibrate.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
         list.SelectionChanged+=delegate{ShowSelected();};
-        var addEntry=Style.Btn(this,"补录",23,554,76,42,()=>Edit(true));addEntry.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
-        var checkEntry=Style.Btn(this,"核对",107,554,76,42,()=>Edit(false));checkEntry.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
-        var removeEntry=Style.Btn(this,"删除",191,554,76,42,Remove);removeEntry.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
-        var historyBtn=Style.Btn(this,"载入历史",275,554,110,42,LoadHistory);historyBtn.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
-        var folderBtn=Style.Btn(this,"记录目录",393,554,110,42,()=>{Directory.CreateDirectory(folder);Process.Start("explorer.exe","\""+folder+"\"");});folderBtn.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        addEntry=Style.Btn(this,"补录",23,554,76,42,()=>Edit(true));addEntry.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        checkEntry=Style.Btn(this,"核对",107,554,76,42,()=>Edit(false));checkEntry.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        removeEntry=Style.Btn(this,"删除",191,554,76,42,Remove);removeEntry.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        historyBtn=Style.Btn(this,"载入历史",275,554,110,42,LoadHistory);historyBtn.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
+        folderBtn=Style.Btn(this,"记录目录",393,554,110,42,()=>{Directory.CreateDirectory(folder);Process.Start("explorer.exe","\""+folder+"\"");});folderBtn.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
         locate=Style.Btn(this,"定位上局文件",511,554,138,42,LocateLast);locate.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
         locate.Enabled=false;
-        var editHint=Style.Text(this,"双击可修改落点与朝向",659,554,181,42,15,Style.Sub);
+        editHint=Style.Text(this,"双击可修改落点与朝向",659,554,181,42,15,Style.Sub);
         editHint.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
         saveRef=Style.Btn(this,"设为提示轴",856,554,160,42,UseCurrent,true);
         saveRef.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
         launch=Style.Btn(this,"选择游戏窗口",23,604,150,40,Launch);
         launch.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
-        var minHint=Style.Text(this,"最小化可继续记录，点 × 停录并收起",185,604,527,40,15,Style.Sub);
+        minHint=Style.Text(this,"最小化可继续记录，点 × 停录并收起",185,604,527,40,15,Style.Sub);
         minHint.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
-        var obs=Style.Btn(this,"OBS 录制说明",728,604,148,40,()=>MessageBox.Show(this,
-            "方法一  ·  窗口捕获\n先连接游戏，添加「窗口捕获」，选择\n[ruler-timer.exe] 明日方舟费用尺 - OBS。\n捕获方法选「自动」。若旧来源画面异常，请新建一个来源。\n\n"+
-            "方法二  ·  浏览器来源（只显示计时）\n添加「浏览器」，勾选「本地文件」，选择费用尺目录中的\nOBS-clock.html，宽度填 480，高度填 128。\n计时器需保持运行，无需开启操作记录。\n\n"+
+        obs=Style.Btn(this,"OBS 录制说明",728,604,148,40,()=>MessageBox.Show(this,
+            "方法一  ·  窗口捕获\n先连接游戏，添加「窗口捕获」，选择\n[ruler-app.exe] 明日方舟费用尺 - OBS。\n捕获方法选「自动」。若旧来源画面异常，请新建一个来源。\n在「悬浮模式」选择 纯计时 / 计时与提示 / 完整辅助（含部署图），\n主窗隐藏后窗口捕获跟随统一白色 HUD；返回主窗恢复纯计时。\n\n"+
+            "方法二  ·  浏览器来源（纯计时，仍为星空背景）\n添加「浏览器」，勾选「本地文件」，选择费用尺目录中的\nOBS-clock.html，宽度填 480，高度填 128。\n纯计时仍可用此页面，计时器保持运行，无需开启操作记录。\n\n"+
             "把来源放在游戏上方。费用条停走时，~ 表示按战斗速度估算。",
             "用 OBS 录制费用尺",MessageBoxButtons.OK,MessageBoxIcon.Information));
         obs.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
-        var exitBtn=Style.Btn(this,"退出费用尺",888,604,128,40,()=>{exiting=true;Close();});
+        exitBtn=Style.Btn(this,"退出费用尺",888,604,128,40,()=>{exiting=true;Close();});
         exitBtn.Anchor=AnchorStyles.Bottom|AnchorStyles.Right;
         footer=Style.Text(this,note,23,652,994,36,14,Style.Sub);
         footer.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
-        mini=new Mini(()=>Expand());
+        LayoutDashboard();
+        overlay=new TimerOverlay(engine,Expand,CloseTimerFromOverlay);
         tick.Tick+=delegate{UpdateScreen();};
         Shown+=delegate{Init();};
         FormClosing+=delegate(object sender,FormClosingEventArgs a){
+            if(exiting)CancelFloatRequest();
             if(!layout&&!exiting&&a.CloseReason==CloseReason.UserClosing){
                 a.Cancel=true;
+                bool pending=floatWaiting||engine.WaitingForWindow||reselectPending;
+                CancelFloatRequest();reselectPending=false;
+                if(pending){
+                    int oldConnection=engine.Connection;
+                    if(oldConnection>0)floatIgnoredConnection=oldConnection;
+                    try{engine.StopTimer();}catch{}
+                    if(overlay!=null&&overlay.Visible)overlay.Hide();
+                }
                 if(engine.Recording)SetRecording(false,true);
-                mini.Hide();Hide();return;
+                Hide();return;
             }
             if(!layout&&!editing)DrainNotices();
             if(exiting&&!saveClose.ExitRequested&&!discardingSaves){
@@ -447,8 +433,11 @@ sealed class Dashboard:Form {
             if(discardingSaves)saves.Stop(false,TimeSpan.FromMilliseconds(50));
             else saves.Stop(true,TimeSpan.FromMilliseconds(50));
             saveClose.Reset();waitingToClose=false;
-            engine.Stop();tick.Stop();mini.Dispose();
-            if(tray!=null){tray.Visible=false;tray.Icon.Dispose();tray.ContextMenuStrip.Dispose();tray.Dispose();}
+            engine.Stop();if(exiting)engine.WaitTimer(500);
+            tick.Stop();
+            if(overlay!=null&&!overlay.IsDisposed)overlay.Dispose();
+            overlay=null;
+            ReleaseResources();
         };
     }
     void Init(){
@@ -471,9 +460,10 @@ sealed class Dashboard:Form {
             engine.Latest=Clock.Manual(515);engine.Latest.Seen=Engine.Now;engine.Latest.Width=1280;engine.Latest.Height=720;
             engine.Online=engine.Active=true;engine.LogState="战斗中";UpdateScreen();
             using(var bmp=new Bitmap(Width,Height)){DrawToBitmap(bmp,new Rectangle(0,0,Width,Height));bmp.Save("layout.png");}
-            mini.Location=new Point(-20000,-20000);mini.Show();mini.Refresh();
+            overlay.LayoutSample(HudSamples.Pure(),0,"timer-pure.png");
             engine.Latest.Elapsed=658;engine.Latest.Seen=Engine.Now;UpdateScreen();
-            using(var bmp=new Bitmap(mini.Width,mini.Height)){mini.DrawToBitmap(bmp,new Rectangle(0,0,mini.Width,mini.Height));bmp.Save("mini.png");}
+            overlay.LayoutSample(HudSamples.At658(),1,"timer-hint.png");
+            overlay.LayoutSample(HudSamples.At658(),2,"timer-map.png");
             using(var dialog=new EditBox(run.events.Last(),null)){
                 dialog.StartPosition=FormStartPosition.Manual;dialog.Location=new Point(-19000,-19000);dialog.Show();
                 using(var bmp=new Bitmap(dialog.Width,dialog.Height)){dialog.DrawToBitmap(bmp,new Rectangle(0,0,dialog.Width,dialog.Height));bmp.Save("position.png");}
@@ -500,7 +490,9 @@ sealed class Dashboard:Form {
     }
     bool Running(){return engine.Running;}
     void Launch(){
-        if(Running()){note="费用尺已启动。如需换窗口，请先从托盘退出计时器。";return;}
+        if(reselectPending){note="正在停止等待，请稍候再选择游戏窗口。";PaintStatus();return;}
+        if(engine.WaitingForWindow||(floatWaiting&&floatWaitWindow)){RequestReselect();return;}
+        if(Running()){note="费用尺正在运行。如需换窗口，请在计时尺上右键选择「关闭费用尺」，再点「选择游戏窗口」。";PaintStatus();return;}
         bool history=false,auto=false;
         editing=true;
         try{using(var pick=new Picker()){
@@ -510,12 +502,36 @@ sealed class Dashboard:Form {
         if(history){LoadHistory();return;}
         SetRecording(Engine.Saved,false);StartRuler(auto);
     }
-    void StartRuler(bool matched){
+    bool StartRuler(bool matched,bool waitForWindow=false){
         try{
-            if(Running())return;
-            engine.Launch();
-            note=matched?"正在连接所选窗口。请把游戏放在前台。":"请在连接窗口中选择游戏。";
-        }catch(Exception ex){note="启动失败 · "+ex.Message;}
+            if(Running()){note="费用尺正在连接或退出，请稍候再试。";return false;}
+            if(engine.Core==null&&!File.Exists(Path.Combine(Engine.Root,"ruler_timer.dll"))){note="启动失败 · 未找到计时核心。";return false;}
+            if(!engine.Launch(waitForWindow)){note="启动失败 · 费用尺未能启动。";return false;}
+            if(overlay!=null){overlay.SetMode(0);if(!overlay.Visible)overlay.EnsureShown();}
+            note=matched?"正在连接所选窗口。请把游戏放在前台。":waitForWindow?"正在重新连接费用尺，查找游戏窗口…":"正在连接费用尺，请稍候。";
+            return true;
+        }catch(Exception ex){note="启动失败 · "+ex.Message;return false;}
+    }
+    void RequestReselect(){
+        if(layout||reselectPending)return;
+        CancelFloatRequest();
+        if(overlay!=null&&overlay.Visible)overlay.Hide();
+        RestoreMain(false);
+        int oldConnection=engine.Connection;
+        if(oldConnection>0)floatIgnoredConnection=oldConnection;
+        try{engine.StopTimer();}catch{}
+        reselectPending=true;
+        note="正在停止等待，随后选择游戏窗口…";
+        try{if(!tick.Enabled)tick.Start();}catch{}
+        PaintStatus();
+    }
+    void PumpReselect(){
+        if(!reselectPending)return;
+        if(engine.Busy||engine.Running)return;
+        if(!engine.WaitTimer(0))return;
+        reselectPending=false;
+        note="请选择游戏窗口。";
+        Launch();
     }
     string NewDraft(){return Path.Combine(folder,DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")+"_"+Guid.NewGuid().ToString("N").Substring(0,5)+".json");}
     bool Save(){
@@ -690,12 +706,24 @@ sealed class Dashboard:Form {
         note="本局自动记录，标为“待核”的操作可双击确认。";
     }
     void UpdateScreen(){
+        if(IsDisposed||Disposing)return;
         if(!saveClose.ShouldProcessUiTick(editing))return;
-        if(Interlocked.Exchange(ref engine.ShowRequested,0)!=0||(Program.Reopen!=null&&Program.Reopen.WaitOne(0)))Expand();
+        if(Program.Reopen!=null&&Program.Reopen.WaitOne(0))Expand();
         if(Interlocked.Exchange(ref engine.TimerClosed,0)!=0){
-            note="计时器已关闭。点击“选择游戏窗口”可重新连接。";
-            if(!Visible&&!mini.Visible)Expand();
+            int closed=engine.TimerClosedConnection;
+            bool stale=closed!=engine.Connection;
+            bool ignored=closed==floatIgnoredConnection;
+            if(ignored)floatIgnoredConnection=0;
+            if(!stale&&!ignored&&!floatWaiting&&!engine.WaitingForWindow&&!reselectPending){
+                CancelFloatRequest();
+                if(overlay!=null&&overlay.Visible){overlay.SetMode(0);overlay.Hide();}
+                note="计时器已关闭。点击“选择游戏窗口”可重新连接。";
+                RestoreMain(true);
+                PaintStatus();
+            }
         }
+        PumpFloatRequest();
+        PumpReselect();
         bool update=DrainNotices();
         DrainSaveCompletions();
         if(saveClose.Waiting){
@@ -738,20 +766,24 @@ sealed class Dashboard:Form {
     }
     void PaintStatus(){
         CheckPhoto();
-        bool hidden=(!Visible||WindowState==FormWindowState.Minimized)&&!mini.Visible;
+        bool hidden=(!Visible||WindowState==FormWindowState.Minimized)&&!(overlay!=null&&overlay.Visible);
         tick.Interval=hidden?180:engine.Active?75:180;
         if(hidden&&!layout)return;
         var t=engine.Latest;bool live=engine.Online&&Engine.Usable(t);
         bool current=generation>=0&&generation==engine.Generation;
         bool finished=current&&run.result!=null;
+        bool gameWaiting=!layout&&engine.WaitingForWindow;
         clock.Text=live?Clock.Show(t.Elapsed):"00:00:00";
-        connection.Text=engine.Online?"已连接  ·  "+engine.LogState+(engine.Active&&engine.Recording?"  ·  "+engine.Visual:""):
+        connection.Text=gameWaiting?"等待游戏窗口  ·  打开游戏后自动连接":
+            engine.Online?"已连接  ·  "+engine.LogState+(engine.Active&&engine.Recording?"  ·  "+engine.Visual:""):
             Running()?"正在连接游戏，首次检查可能需要几秒钟":"未连接游戏  ·  可浏览历史记录";
-        mode.Text=!engine.Recording?"记录已关闭  ·  计时和提示可用":engine.Active?"正在记录  ·  自动保存":"记录已开启  ·  等待战斗";
+        mode.Text=gameWaiting?"可点「选择游戏窗口」重新选择":
+            !engine.Recording?"记录已关闭  ·  计时和提示可用":engine.Active?"正在记录  ·  自动保存":"记录已开启  ·  等待战斗";
         if(engine.Recording&&finished&&!savingError)mode.Text=BattleWatch.Caption(run.result)+"  ·  本局已保存";
-        mode.ForeColor=engine.Recording?Style.Accent:Style.Sub;
-        launch.Enabled=!engine.Online&&!Running();
-        footer.Text=saves.HasPending?(savingError?"保存失败，后台重试中 · "+saveFailure:"正在后台保存记录…"):engine.Fault!=""?engine.Fault:engine.Recording&&engine.OcrError!=""?engine.OcrError:note;
+        mode.ForeColor=engine.Recording&&!gameWaiting?Style.Accent:Style.Sub;
+        launch.Enabled=!engine.Online&&(!Running()||gameWaiting)&&!reselectPending;
+        footer.Text=saves.HasPending?(savingError?"保存失败，后台重试中 · "+saveFailure:"正在后台保存记录…"):engine.Fault!=""?engine.Fault:engine.Recording&&engine.OcrError!=""?engine.OcrError:
+            gameWaiting?"等待游戏窗口 · 打开游戏后将自动进入悬浮模式，也可点「选择游戏窗口」重新选择。":reselectPending?"正在停止等待，随后选择游戏窗口…":note;
         footer.ForeColor=savingError||engine.Fault!=""||engine.Recording&&engine.OcrError!=""?Style.Warn:Style.Sub;
         if(run.omitted_images>0&&!savingError&&!saves.HasPending)footer.Text="文件较大，已略过 "+run.omitted_images+" 张缩略图，操作与坐标已保留。 "+footer.Text;
         int n=reference.events.Count;disable.Enabled=n>0;
@@ -759,11 +791,12 @@ sealed class Dashboard:Form {
         var upcoming=reference.events.Where(e=>!finished&&!waiting&&!e.review&&(!engine.Active||!live||e.elapsed_frames>=t.Elapsed-12)).Take(2).ToList();
         string prompt=n==0?(engine.Recording?"记录一局后，可设为提示轴":"可载入历史记录，设置提示轴"):upcoming.Count==0?"本轴操作已提示完毕":"";
         string line2=engine.Recording?"本局 "+run.events.Count+" 条  ·  待核 "+run.events.Count(e=>e.review)+" 条":"记录已关闭  ·  从费用尺或托盘可重新打开";
-        bool soon=false;Entry shown=null;FieldGrid board=reference.grid;
+        bool soon=false;Entry shown=null;FieldGrid board=reference.grid;string countdown=null;
         if(upcoming.Count>0){
             var a=upcoming[0];shown=a;prompt=Clock.Show(a.elapsed_frames)+"  "+a.@operator+"  "+a.Caption;
             if(engine.Active&&live){
                 int d=a.elapsed_frames-t.Elapsed;soon=d<=60;
+                countdown=d<=0?"现在":string.Format("{0:0.0} 秒",d/30.0);
                 prompt+=d<=0?"  现在":string.Format("  {0:0.0} 秒",d/30.0);
             }
             if(upcoming.Count>1){
@@ -785,14 +818,114 @@ sealed class Dashboard:Form {
         nextPlace.Text=subtitle;next.Text=prompt;next.ForeColor=soon?Style.Warn:Style.Ink;
         string shortState=!engine.Recording?"记录已关":engine.Active?"记录中 · "+engine.Visual:"等待战斗";
         if(engine.Recording&&finished&&!savingError)shortState=BattleWatch.Caption(run.result)+" · 已保存";
-        mini.PaintInfo(clock.Text+"   "+shortState,prompt,line2,soon?Color.FromArgb(255,202,100):Color.White,pin,board,subtitle);
+        string cue=prompt;
+        if(upcoming.Count>0&&countdown!=null){
+            var a=upcoming[0];cue=countdown+"  "+Clock.Show(a.elapsed_frames)+"  "+a.@operator+"  "+a.Caption;
+        }
+        if(gameWaiting){
+            prompt="等待游戏窗口";subtitle="打开游戏后自动进入悬浮模式；也可点「选择游戏窗口」重新选择";soon=false;
+            nextPlace.Text=subtitle;next.Text=prompt;next.ForeColor=Style.Ink;
+            shortState="等待游戏窗口";cue="等待游戏窗口";
+        }
+        if(overlay!=null)overlay.SetAssist(new HudAssist{Status=shortState,Cue=cue,Detail=subtitle,Tail=line2,Urgent=soon,Pin=gameWaiting?null:pin,Board=board,
+            MapHint=gameWaiting?"等待游戏窗口":shown==null?"部署预览":shown.action=="deploy"?"未记录位置":shown.Caption});
     }
-    void Compact(){
-        var bounds=Screen.FromControl(this).WorkingArea;
-        mini.Location=new Point(bounds.Left+(bounds.Width-mini.Width)/2,bounds.Top+12);
-        mini.Show();Hide();
+    void ShowFloatMenu(Control anchor){
+        if(floatMenu==null){
+            floatMenu=new ContextMenuStrip{Font=Style.F(14)};
+            string[] caps={"纯计时","计时与提示","完整辅助（含部署图）"};
+            for(int i=0;i<caps.Length;i++){
+                int mode=i;var item=new ToolStripMenuItem(caps[i]);
+                item.Click+=delegate{EnterFloat(mode);};
+                floatMenu.Items.Add(item);
+            }
+        }
+        floatMenu.Show(anchor,new Point(0,anchor.Height));
     }
-    void Expand(){mini.Hide();Show();WindowState=FormWindowState.Normal;BringToFront();Activate();}
+    bool FloatReady(){return !layout&&engine.Online&&!engine.WaitingForWindow&&!engine.Draining&&(engine.Connection==0||engine.Running);}
+    void CancelFloatRequest(){floatWaiting=false;floatLaunched=false;floatWaitWindow=false;floatDeadline=0;}
+    void RestoreMain(bool activate){
+        if(IsDisposed||Disposing)return;
+        if(!Visible)Show();
+        if(WindowState==FormWindowState.Minimized)WindowState=FormWindowState.Normal;
+        BringToFront();
+        if(activate)Activate();
+    }
+    void ApplyFloat(int mode){
+        CancelFloatRequest();
+        floatMode=Math.Max(0,Math.Min(2,mode));
+        overlay.SetMode(floatMode);
+        if(!overlay.Visible)overlay.EnsureShown();
+        PaintStatus();
+        Hide();
+    }
+    void FailFloat(string message){
+        if(engine.Connection>0&&(engine.Draining||!engine.Busy))floatIgnoredConnection=engine.Connection;
+        CancelFloatRequest();
+        note=message;engine.Fault="";
+        if(overlay!=null&&overlay.Visible)overlay.Hide();
+        RestoreMain(true);
+        PaintStatus();
+    }
+    void PumpFloatRequest(){
+        if(!floatWaiting)return;
+        if(layout){CancelFloatRequest();return;}
+        if(FloatReady()){ApplyFloat(floatMode);return;}
+        if(engine.WaitingForWindow){
+            floatLaunched=true;floatWaitWindow=true;floatDeadline=0;
+            if(overlay!=null&&!overlay.IsDisposed){
+                if(overlay.Mode!=floatMode)overlay.SetMode(floatMode);
+                if(!overlay.Visible)overlay.EnsureShown();
+            }
+            return;
+        }
+        if(floatLaunched&&!engine.Busy){
+            FailFloat(engine.Fault!=""?engine.Fault:"费用尺连接已结束，未能进入悬浮模式。");return;
+        }
+        if(floatDeadline==0)floatDeadline=Engine.Now+FloatWaitMs;
+        if(Engine.Now>=floatDeadline){FailFloat("连接费用尺超时，已保留主窗口。");return;}
+        if(!floatLaunched&&!engine.Busy){
+            if(StartRuler(false,true)){
+                floatLaunched=true;floatWaitWindow=true;floatDeadline=Engine.Now+FloatWaitMs;
+                note="正在重新连接费用尺，连接就绪后将进入悬浮模式。";
+            }else FailFloat(note!=""?note:"启动费用尺失败，已保留主窗口。");
+        }
+    }
+    void EnterFloat(int mode){
+        mode=Math.Max(0,Math.Min(2,mode));
+        if(layout){
+            overlay.SetMode(mode);
+            if(!overlay.Visible){overlay.Location=new Point(-20000,-20000);overlay.EnsureShown();}
+            Hide();PaintStatus();return;
+        }
+        reselectPending=false;
+        if(FloatReady()&&!floatWaiting){ApplyFloat(mode);return;}
+        if(!floatWaiting){
+            floatWaiting=true;floatLaunched=false;floatMode=mode;floatDeadline=Engine.Now+FloatWaitMs;
+            note="正在连接费用尺，连接就绪后将进入悬浮模式。";
+        }else floatMode=mode;
+        RestoreMain(false);
+        PumpFloatRequest();
+        PaintStatus();
+    }
+    void CloseTimerFromOverlay(){
+        CancelFloatRequest();reselectPending=false;
+        int connection=engine.Connection;
+        try{engine.StopTimer();}catch{}
+        if(connection>0)floatIgnoredConnection=connection;
+        if(overlay!=null&&overlay.Visible)overlay.Hide();
+        RestoreMain(true);
+        note="费用尺已关闭。需要时在主窗选择「悬浮模式」可重新开启。";
+        PaintStatus();
+    }
+    void Expand(){
+        if(IsDisposed||Disposing)return;
+        reselectPending=false;
+        CancelFloatRequest();
+        if(overlay!=null&&overlay.Visible)overlay.SetMode(0);
+        RestoreMain(true);
+        PaintStatus();
+    }
     Entry Selected(){return list.CurrentRow==null?null:list.CurrentRow.Tag as Entry;}
     void Edit(bool add){
         var t=engine.Latest;var e=add?Entry.Make(engine.Active&&t!=null?t:Clock.Manual(run.events.Count==0?0:run.events.Last().elapsed_frames),"skill","","手动","按操作发生时的累计帧填写。",false):Selected();
@@ -832,7 +965,7 @@ sealed class Dashboard:Form {
         if(r.events.Count==0){MessageBox.Show("请先核对至少一条记录。");return;}
         string msg="使用 "+r.events.Count+" 条记录提示下一步？\n将跳过 "+(source.events.Count-r.events.Count)+" 条待核操作。历史记录保持不变。";
         if(MessageBox.Show(msg,"设置增强提示轴",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
-        try{r.Save(referenceFile);reference=r;refTitle="提示轴";note="已设置提示轴。切换到悬浮模式后，右键可展开。";}
+        try{r.Save(referenceFile);reference=r;refTitle="提示轴";note="已设置提示轴。切换到悬浮模式后，可点「展开」或从托盘返回。";}
         catch(Exception e){MessageBox.Show(e.Message,"更新失败");}
     }
     void DisableReference(){
@@ -840,6 +973,16 @@ sealed class Dashboard:Form {
             if(File.Exists(referenceFile))File.Move(referenceFile,NewDraft());
             reference=new RunFile();refTitle="";note="提示轴已移入增强记录。";
         }catch(Exception x){MessageBox.Show(x.Message);}
+    }
+    protected override void Dispose(bool disposing){
+        if(disposing){
+            CancelFloatRequest();reselectPending=false;
+            if(tick!=null){tick.Stop();tick.Dispose();}
+            if(overlay!=null&&!overlay.IsDisposed)overlay.Dispose();
+            overlay=null;
+            ReleaseResources();
+        }
+        base.Dispose(disposing);
     }
 }
 }

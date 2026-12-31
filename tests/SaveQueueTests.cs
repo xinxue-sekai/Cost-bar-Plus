@@ -11,6 +11,7 @@ class SaveQueueTests {
             NewerSnapshotSupersedesQueuedWrite();
             WaitForIdleTracksBackgroundCompletion();
             StopWaitsForWritesAndCanBeRetriedAfterTimeout();
+            DisposeAfterSlowWriteDoesNotReleaseInFlightWaitHandle();
             DashboardExitWaitsForQueuedSaveEvenWhenExiting();
             DashboardTickContinuesDuringExitWait();
             DashboardExitCanAbandonAfterTimeout();
@@ -64,6 +65,19 @@ class SaveQueueTests {
         queue.Enqueue("stop.json",1);Must(entered.Wait(1000),"stop test writer starts");
         Must(!queue.Stop(true,TimeSpan.FromMilliseconds(30)),"drain stop reports timeout while writer is blocked");
         release.Set();Must(queue.Stop(true,TimeSpan.FromSeconds(1)),"drain stop resumes after timeout and joins worker");
+        entered.Dispose();release.Dispose();
+    }
+    static void DisposeAfterSlowWriteDoesNotReleaseInFlightWaitHandle(){
+        var entered=new ManualResetEventSlim(false);var release=new ManualResetEventSlim(false);
+        int writes=0;
+        var queue=new SerialSaveQueue<int>((path,value)=>{Interlocked.Increment(ref writes);entered.Set();release.Wait();});
+        queue.Enqueue("slow.json",1);Must(entered.Wait(1000),"slow save enters writer");
+        queue.Dispose();
+        Must(Volatile.Read(ref writes)==1&&!release.IsSet,"dispose returns while slow write remains in flight");
+        release.Set();
+        Must(SpinWait.SpinUntil(()=>!queue.HasPending,2000),"slow save exits after dispose without touching released wait handle");
+        Thread.Sleep(50);
+        Must(Volatile.Read(ref writes)==1,"in-flight save is persisted once and not retried after dispose");
         entered.Dispose();release.Dispose();
     }
     static void DashboardExitWaitsForQueuedSaveEvenWhenExiting(){

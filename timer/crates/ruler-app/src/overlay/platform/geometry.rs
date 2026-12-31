@@ -7,10 +7,27 @@ use ruler_core::analysis::roi::find_cost_bar_roi;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
 use super::{
-    LOGICAL_H, LOGICAL_PANEL_H, LOGICAL_TOOLBAR_H, LOGICAL_TOOLBAR_RIGHT_PAD,
-    LOGICAL_TOOLBAR_TOP_GAP, LOGICAL_TOOLBAR_W, LOGICAL_UPDATE_BADGE_LEFT_PAD,
-    LOGICAL_UPDATE_BADGE_W, LOGICAL_W,
+    ASSIST_H_FULL_MAP, ASSIST_H_FULL_NO_MAP, ASSIST_H_HINT, LOGICAL_H, LOGICAL_PANEL_H,
+    LOGICAL_TOOLBAR_H, LOGICAL_TOOLBAR_RIGHT_PAD, LOGICAL_TOOLBAR_TOP_GAP, LOGICAL_TOOLBAR_W,
+    LOGICAL_UPDATE_BADGE_LEFT_PAD, LOGICAL_UPDATE_BADGE_W, LOGICAL_W,
 };
+
+/// Logical height of the assist block appended below the panel.
+/// `mode`: 0 = none, 1 = timer hint, 2 = full assist. Must mirror
+/// `assist-height` in `ui/hud.slint`.
+pub(super) fn assist_logical_height(mode: u8, has_map: bool) -> f32 {
+    match mode {
+        1 => ASSIST_H_HINT,
+        2 if has_map => ASSIST_H_FULL_MAP,
+        2 => ASSIST_H_FULL_NO_MAP,
+        _ => 0.0,
+    }
+}
+
+/// Total logical HUD height (collapsed 82px + assist block).
+pub(super) fn total_logical_height(assist_h: f32) -> f32 {
+    LOGICAL_H + assist_h.max(0.0)
+}
 
 // Reset cover animation timing (compact ~0.7s total). All three phases
 // use a smoothstep curve so motion eases in/out non-linearly.
@@ -90,27 +107,43 @@ pub(super) fn advance_displayed_progress(displayed: f32, target: f32) -> f32 {
     }
 }
 
+/// `assist_h` is the logical height of the assist block currently shown
+/// (0 when in pure-timer mode). The assist block sits directly under the
+/// panel; the hover toolbar follows below it.
 pub(super) fn outer_area_should_pass_through_at(
     x: i32,
     y: i32,
     scale: f32,
     running: bool,
     update_available: bool,
+    assist_h: f32,
 ) -> bool {
-    if y < (LOGICAL_PANEL_H * scale).round() as i32 {
+    let logical_y = y as f32 / scale;
+    if logical_y < LOGICAL_PANEL_H {
         return false;
     }
-    if running && toolbar_hit_zone_contains(x as f32 / scale, y as f32 / scale, update_available) {
+    if assist_h > 0.0 && logical_y < LOGICAL_PANEL_H + assist_h {
+        // Assist block is an opaque, interactive surface (expand link / drag).
+        return false;
+    }
+    if running
+        && toolbar_hit_zone_contains(x as f32 / scale, logical_y, update_available, assist_h)
+    {
         return false;
     }
     true
 }
 
-fn toolbar_hit_zone_contains(logical_x: f32, logical_y: f32, update_available: bool) -> bool {
+fn toolbar_hit_zone_contains(
+    logical_x: f32,
+    logical_y: f32,
+    update_available: bool,
+    assist_h: f32,
+) -> bool {
     let left = LOGICAL_W - LOGICAL_TOOLBAR_W - LOGICAL_TOOLBAR_RIGHT_PAD;
     let right = LOGICAL_W - LOGICAL_TOOLBAR_RIGHT_PAD;
-    let top = LOGICAL_PANEL_H;
-    let bottom = LOGICAL_PANEL_H + LOGICAL_TOOLBAR_TOP_GAP + LOGICAL_TOOLBAR_H;
+    let top = LOGICAL_PANEL_H + assist_h.max(0.0);
+    let bottom = top + LOGICAL_TOOLBAR_TOP_GAP + LOGICAL_TOOLBAR_H;
 
     let in_vertical_band = logical_y >= top && logical_y < bottom;
     if !in_vertical_band {
@@ -121,6 +154,26 @@ fn toolbar_hit_zone_contains(logical_x: f32, logical_y: f32, update_available: b
         && logical_x >= LOGICAL_UPDATE_BADGE_LEFT_PAD
         && logical_x < LOGICAL_UPDATE_BADGE_LEFT_PAD + LOGICAL_UPDATE_BADGE_W;
     in_controls || in_update_badge
+}
+
+/// Physical origin for a window whose panel top anchor is
+/// `(anchor_left, anchor_top)`. The anchor stays put when the window fits in
+/// the monitor work area (expanding downward from the panel); only when it
+/// would overflow does the window clamp/shift up inside the work area. No
+/// height delta is accumulated, so expanding/collapsing and map show/hide
+/// always resolve to the same position without drift, and collapsing returns
+/// to the anchor. Supports negative-coordinate secondary monitors.
+pub(super) fn placed_origin(
+    anchor_left: i32,
+    anchor_top: i32,
+    width: i32,
+    height: i32,
+    work: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (work_left, work_top, work_right, work_bottom) = work;
+    let left = anchor_left.clamp(work_left, (work_right - width).max(work_left));
+    let top = anchor_top.clamp(work_top, (work_bottom - height).max(work_top));
+    (left, top)
 }
 
 /// Returns `(left, top, width, height, base_scale)` in physical pixels.
@@ -165,7 +218,7 @@ mod tests {
         let x = ((LOGICAL_W - LOGICAL_TOOLBAR_RIGHT_PAD - 10.0) * scale).round() as i32;
         let y = ((LOGICAL_PANEL_H + LOGICAL_TOOLBAR_TOP_GAP + 10.0) * scale).round() as i32;
 
-        assert!(!outer_area_should_pass_through_at(x, y, scale, true, false));
+        assert!(!outer_area_should_pass_through_at(x, y, scale, true, false, 0.0));
     }
 
     #[test]
@@ -175,7 +228,7 @@ mod tests {
         let x = ((toolbar_left + 12.0) * scale).round() as i32;
         let y = ((LOGICAL_PANEL_H + LOGICAL_TOOLBAR_TOP_GAP + 10.0) * scale).round() as i32;
 
-        assert!(!outer_area_should_pass_through_at(x, y, scale, true, false));
+        assert!(!outer_area_should_pass_through_at(x, y, scale, true, false, 0.0));
     }
 
     #[test]
@@ -184,7 +237,7 @@ mod tests {
         let x = ((LOGICAL_W - LOGICAL_TOOLBAR_RIGHT_PAD - 10.0) * scale).round() as i32;
         let y = ((LOGICAL_PANEL_H + 1.0) * scale).round() as i32;
 
-        assert!(!outer_area_should_pass_through_at(x, y, scale, true, false));
+        assert!(!outer_area_should_pass_through_at(x, y, scale, true, false, 0.0));
     }
 
     #[test]
@@ -193,7 +246,7 @@ mod tests {
         let x = ((LOGICAL_UPDATE_BADGE_LEFT_PAD + 10.0) * scale).round() as i32;
         let y = ((LOGICAL_PANEL_H + LOGICAL_TOOLBAR_TOP_GAP + 10.0) * scale).round() as i32;
 
-        assert!(!outer_area_should_pass_through_at(x, y, scale, true, true));
+        assert!(!outer_area_should_pass_through_at(x, y, scale, true, true, 0.0));
     }
 
     #[test]
@@ -202,7 +255,7 @@ mod tests {
         let x = ((LOGICAL_UPDATE_BADGE_LEFT_PAD + 10.0) * scale).round() as i32;
         let y = ((LOGICAL_PANEL_H + LOGICAL_TOOLBAR_TOP_GAP + 10.0) * scale).round() as i32;
 
-        assert!(outer_area_should_pass_through_at(x, y, scale, true, false));
+        assert!(outer_area_should_pass_through_at(x, y, scale, true, false, 0.0));
     }
 
     #[test]
@@ -211,7 +264,7 @@ mod tests {
         let x = (20.0_f32 * scale).round() as i32;
         let y = ((LOGICAL_PANEL_H + LOGICAL_TOOLBAR_TOP_GAP + 10.0) * scale).round() as i32;
 
-        assert!(outer_area_should_pass_through_at(x, y, scale, true, false));
+        assert!(outer_area_should_pass_through_at(x, y, scale, true, false, 0.0));
     }
 
     #[test]
@@ -220,7 +273,7 @@ mod tests {
         let x = ((LOGICAL_W - LOGICAL_TOOLBAR_RIGHT_PAD - 10.0) * scale).round() as i32;
         let y = ((LOGICAL_PANEL_H + LOGICAL_TOOLBAR_TOP_GAP + 10.0) * scale).round() as i32;
 
-        assert!(outer_area_should_pass_through_at(x, y, scale, false, false));
+        assert!(outer_area_should_pass_through_at(x, y, scale, false, false, 0.0));
     }
 
     #[test]
@@ -300,5 +353,136 @@ mod tests {
         let total = RESET_EXPAND_MS + RESET_HOLD_MS + RESET_CONTRACT_MS;
         let p = compute_reset_phase(total);
         assert!(p.done);
+    }
+
+    #[test]
+    fn assist_block_is_hit_testable_even_when_not_running() {
+        let scale = 2.5;
+        let x = (30.0_f32 * scale).round() as i32;
+        let y = ((LOGICAL_PANEL_H + 20.0) * scale).round() as i32;
+
+        assert!(!outer_area_should_pass_through_at(
+            x,
+            y,
+            scale,
+            false,
+            false,
+            assist_logical_height(1, false),
+        ));
+    }
+
+    #[test]
+    fn collapsed_assist_area_still_passes_through() {
+        let scale = 2.5;
+        let x = (30.0_f32 * scale).round() as i32;
+        let y = ((LOGICAL_PANEL_H + 20.0) * scale).round() as i32;
+
+        assert!(outer_area_should_pass_through_at(
+            x, y, scale, true, false, 0.0
+        ));
+    }
+
+    #[test]
+    fn toolbar_follows_assist_block_downwards() {
+        let scale = 2.5;
+        let assist_h = assist_logical_height(2, true);
+        let x = ((LOGICAL_W - LOGICAL_TOOLBAR_RIGHT_PAD - 10.0) * scale).round() as i32;
+        let toolbar_y = LOGICAL_PANEL_H + assist_h + LOGICAL_TOOLBAR_TOP_GAP + 10.0;
+        let y = (toolbar_y * scale).round() as i32;
+
+        assert!(!outer_area_should_pass_through_at(
+            x, y, scale, true, false, assist_h
+        ));
+        // The old toolbar band (y=58..82 when collapsed) is inside the assist
+        // block while expanded, so it stays interactive instead of a hole.
+        let old_y = ((LOGICAL_PANEL_H + LOGICAL_TOOLBAR_TOP_GAP + 10.0) * scale).round() as i32;
+        assert!(!outer_area_should_pass_through_at(
+            x, old_y, scale, true, false, assist_h
+        ));
+    }
+
+    #[test]
+    fn left_of_toolbar_below_assist_passes_through() {
+        let scale = 2.5;
+        let assist_h = assist_logical_height(1, false);
+        let x = (10.0_f32 * scale).round() as i32;
+        let y = ((LOGICAL_PANEL_H + assist_h + LOGICAL_TOOLBAR_TOP_GAP + 10.0) * scale)
+            .round() as i32;
+
+        assert!(outer_area_should_pass_through_at(
+            x, y, scale, true, false, assist_h
+        ));
+    }
+
+    #[test]
+    fn assist_heights_match_mode_and_map_presence() {
+        assert_eq!(assist_logical_height(0, false), 0.0);
+        assert_eq!(assist_logical_height(1, false), ASSIST_H_HINT);
+        assert_eq!(assist_logical_height(2, false), ASSIST_H_FULL_NO_MAP);
+        assert_eq!(assist_logical_height(2, true), ASSIST_H_FULL_MAP);
+        assert_eq!(
+            total_logical_height(ASSIST_H_HINT),
+            LOGICAL_H + ASSIST_H_HINT
+        );
+    }
+
+    #[test]
+    fn placed_origin_shifts_up_when_expanded_near_bottom() {
+        let work = (0, 0, 1920, 1080);
+        // Panel home visible at 875: expanded window (480) overflows the
+        // bottom, so it shifts up just enough; collapsing returns to 875.
+        let (_, top) = placed_origin(100, 875, 525, 480, work);
+        assert_eq!(top, 1080 - 480);
+        let (_, collapsed) = placed_origin(100, 875, 525, 205, work);
+        assert_eq!(collapsed, 875);
+    }
+
+    #[test]
+    fn placed_origin_keeps_home_top_when_space_above_exists() {
+        let work = (0, 0, 1920, 1080);
+        let (left, top) = placed_origin(100, 200, 525, 480, work);
+        assert_eq!((left, top), (100, 200));
+    }
+
+    #[test]
+    fn placed_origin_clamps_inside_work_area() {
+        let work = (40, 40, 1920, 1080);
+        let (left, top) = placed_origin(3000, 2000, 525, 205, work);
+        assert_eq!(left, 1920 - 525);
+        assert_eq!(top, 1080 - 205);
+    }
+
+    #[test]
+    fn placed_origin_map_toggle_has_no_cumulative_drift() {
+        let work = (0, 0, 1920, 1080);
+        let base_h = 205;
+        let no_map_h = 205 + (ASSIST_H_FULL_NO_MAP * 2.5).round() as i32;
+        let map_h = 205 + (ASSIST_H_FULL_MAP * 2.5).round() as i32;
+        // Visible home anchor (205 tall panel ends at 1080).
+        let anchor = 1080 - base_h;
+        let mut top = anchor;
+        for _ in 0..12 {
+            let (_, t1) = placed_origin(100, anchor, 525, map_h, work);
+            let (_, t2) = placed_origin(100, anchor, 525, no_map_h, work);
+            let (_, t3) = placed_origin(100, anchor, 525, base_h, work);
+            assert_eq!(t1, 1080 - map_h);
+            assert_eq!(t2, 1080 - no_map_h);
+            assert_eq!(t3, anchor);
+            top = t3;
+        }
+        assert_eq!(top, anchor);
+    }
+
+    #[test]
+    fn placed_origin_supports_negative_secondary_monitor() {
+        // Secondary monitor to the left of the primary: negative x, 0..1080 y.
+        let work = (-1920, 0, 0, 1080);
+        let anchor = 1080 - 205;
+        let (left, top) = placed_origin(-900, anchor, 525, 480, work);
+        assert_eq!(left, -900);
+        assert_eq!(top, 1080 - 480);
+        // Collapsing stays on the secondary monitor at the home anchor.
+        let (left, collapsed) = placed_origin(-900, anchor, 525, 205, work);
+        assert_eq!((left, collapsed), (-900, anchor));
     }
 }

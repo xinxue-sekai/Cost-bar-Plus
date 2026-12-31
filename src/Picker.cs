@@ -138,9 +138,9 @@ sealed class Picker:Form {
         refresh=ActionButton("重新查找",202,108,108,40,()=>Scan(true),false,true);
         cards.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left;
         cards.Bounds=new Rectangle(28,153,276,305);Controls.Add(cards);
-        var other=ActionButton("其他连接方式",28,470,276,44,()=>Confirm(null));
+        var other=ActionButton("其他连接方式",28,470,276,44,()=>OpenManual(null));
         other.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
-        var manual=Style.Text(this,"手动选择模拟器、设备或录像",32,518,272,28,14,PaintUI.Muted);
+        var manual=Style.Text(this,"打开连接设置：模拟器、ADB、PC 窗口或录像",32,518,272,28,14,PaintUI.Muted);
         manual.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;
         Style.Text(this,"画面预览",332,110,220,34,17,PaintUI.Ink,true);
         state=Style.Text(this,"",672,112,280,32,15,PaintUI.Teal,true);state.TextAlign=ContentAlignment.MiddleRight;
@@ -208,12 +208,64 @@ sealed class Picker:Form {
             "开始后请把游戏放在前台，可随时从费用尺打开操作记录。";
         preview.Invalidate();
     }
-    void Confirm(GameWindow window){
-        if(window!=null&&!window.StillHere()){Scan(true);return;}
+    void OpenManual(ManualSeed seed){
         try{
-            Auto=Preferences.Select(window,window!=null&&tiles.Count(c=>c.W.Exists&&c.W.Game==window.Game)>1);
-            if(Engine.Saved!=record.Checked)Engine.Persist(record.Checked);
-            DialogResult=DialogResult.OK;
+            using(var dialog=new ManualConnection(seed)){
+                if(dialog.ShowDialog(this)==DialogResult.OK){
+                    Auto=dialog.AutoSelected;
+                    if(Engine.Saved!=record.Checked)Engine.Persist(record.Checked);
+                    DialogResult=DialogResult.OK;
+                }
+            }
+        }catch(Exception ex){MessageBox.Show(this,"无法打开连接设置。\n"+ex.Message,"连接未开始");}
+    }
+    void Confirm(GameWindow window){
+        if(window==null){OpenManual(null);return;}
+        if(!window.StillHere()){Scan(true);return;}
+        try{
+            if(window.Game=="mumu"||window.Game=="ldplayer"){
+                var existing=GameWindow.Scan().Where(w=>w.Exists&&w.Game==window.Game).ToList();
+                string root;int index;string reason;
+                bool resolved=window.Game=="mumu"
+                    ?TargetLocator.TryResolveMumu(window,out root,out index,out reason)
+                    :TargetLocator.TryResolveLdPlayer(window,out root,out index,out reason);
+                if(existing.Count!=1||!resolved){
+                    var seed=new ManualSeed{Kind=window.Game,InstallPath=root??"",InstanceIndex=index>=0?index.ToString():"",WindowTitle=window.Title??""};
+                    hint.Text=resolved?"检测到多个模拟器窗口，请手动核对安装目录和实例号。":"无法唯一确定模拟器实例，请手动选择安装目录和实例号。";
+                    OpenManual(seed);
+                    return;
+                }
+                var previous=Preferences.LoadOrDefault();
+                string fingerprint=(window.Game=="mumu"?"mumu:":"ldplayer:")+Preferences.Stable(root)+":"+index.ToString();
+                string device="";
+                if(Preferences.Read(previous,"type")==window.Game&&Preferences.Read(previous,"target_fingerprint")==fingerprint)
+                    device=Preferences.Read(previous,"device_id");
+                if(window.Game=="ldplayer"&&string.IsNullOrWhiteSpace(device))device=TargetLocator.LdSerial(index);
+                var target=new TargetConfigData{Type=window.Game,InstallPath=root,InstanceIndex=index,DeviceId=device,Fingerprint=fingerprint,Auto=true};
+                Preferences.SaveTarget(previous,target);
+                Auto=true;
+                if(Engine.Saved!=record.Checked)Engine.Persist(record.Checked);
+                DialogResult=DialogResult.OK;
+                return;
+            }
+            if(window.Game=="window"){
+                string fingerprint=TargetLocator.WindowFingerprint(window);
+                var existing=GameWindow.Scan().Where(w=>w.Exists&&w.Game=="window").ToList();
+                bool duplicate=existing.Count(w=>TargetLocator.WindowFingerprint(w)==fingerprint)>1;
+                if(fingerprint==""||duplicate){
+                    hint.Text="无法唯一确定 PC 窗口，请手动核对窗口标题。";
+                    OpenManual(new ManualSeed{Kind="window",WindowTitle=window.Title??""});
+                    return;
+                }
+                var previous=Preferences.LoadOrDefault();
+                var target=new TargetConfigData{Type="window",WindowHandle=window.Handle.ToInt64(),WindowTitle=window.Title,WindowClass=window.Class,Fingerprint=fingerprint,Auto=true};
+                Preferences.SaveTarget(previous,target);
+                Auto=true;
+                if(Engine.Saved!=record.Checked)Engine.Persist(record.Checked);
+                DialogResult=DialogResult.OK;
+                return;
+            }
+            OpenManual(new ManualSeed{Kind=window.Game,WindowTitle=window.Title??""});
         }catch(Exception ex){MessageBox.Show(this,"无法保存窗口选择。请检查配置文件。\n"+ex.Message,"连接未开始");}
     }
 }

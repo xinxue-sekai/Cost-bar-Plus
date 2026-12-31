@@ -53,29 +53,10 @@ enum FrameSlot {
     Spilled(SpilledFrame),
 }
 
-impl FrameSlot {
-    #[allow(dead_code)]
-    fn id(&self) -> FrameId {
-        match self {
-            FrameSlot::InMemory(f) => f.id,
-            FrameSlot::Spilled(s) => s.id,
-        }
-    }
-
-    #[allow(dead_code)]
-    fn approx_heap_bytes(&self) -> usize {
-        match self {
-            FrameSlot::InMemory(f) => f.approx_heap_bytes(),
-            FrameSlot::Spilled(_) => 64, // just the path + metadata
-        }
-    }
-}
-
 pub struct FrameStoreInner {
     slots: BTreeMap<FrameId, FrameSlot>,
     total_in_memory_bytes: usize,
     spill_config: SpillConfig,
-    spill_counter: u64,
     spilling: HashSet<FrameId>,
     /// When false the store is memory-only: no spill files are ever written
     /// and the spill directory is never created.
@@ -106,19 +87,22 @@ pub struct FrameStore {
 }
 
 impl FrameStore {
-    /// Create a store that may spill older frames to disk when over budget.
-    pub fn new(spill_config: SpillConfig) -> std::io::Result<Self> {
-        std::fs::create_dir_all(&spill_config.spill_dir)?;
-        Ok(Self {
+    fn from_config(spill_config: SpillConfig, disk_spill_enabled: bool) -> Self {
+        Self {
             inner: Mutex::new(FrameStoreInner {
                 slots: BTreeMap::new(),
                 total_in_memory_bytes: 0,
                 spill_config,
-                spill_counter: 0,
                 spilling: HashSet::new(),
-                disk_spill_enabled: true,
+                disk_spill_enabled,
             }),
-        })
+        }
+    }
+
+    /// Create a store that may spill older frames to disk when over budget.
+    pub fn new(spill_config: SpillConfig) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&spill_config.spill_dir)?;
+        Ok(Self::from_config(spill_config, true))
     }
 
     /// Create a memory-only store. It never touches the filesystem: no spill
@@ -126,16 +110,7 @@ impl FrameStore {
     /// The production capture pipeline uses this mode so frames only ever
     /// live in memory and growth is bounded by backpressure, not by disk.
     pub fn memory_only(spill_config: SpillConfig) -> Self {
-        Self {
-            inner: Mutex::new(FrameStoreInner {
-                slots: BTreeMap::new(),
-                total_in_memory_bytes: 0,
-                spill_config,
-                spill_counter: 0,
-                spilling: HashSet::new(),
-                disk_spill_enabled: false,
-            }),
-        }
+        Self::from_config(spill_config, false)
     }
 
     /// Add a freshly captured frame to the store. Returns the frame's assigned
@@ -259,7 +234,6 @@ impl FrameStore {
                     return Ok(());
                 }
             };
-            inner.spill_counter += 1;
             let spill_path = inner
                 .spill_config
                 .spill_dir

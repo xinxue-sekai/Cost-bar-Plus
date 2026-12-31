@@ -418,10 +418,7 @@ fn detect_operator_interaction(
         scale,
     );
 
-    if speed_low >= ROTATING_SPEED_LOW_MIN
-        && pause_low >= ROTATING_PAUSE_LOW_MIN
-        && speed_shadow < ROTATING_SPEED_SHADOW_MAX
-    {
+    if pause_low >= ROTATING_PAUSE_LOW_MIN {
         Some(BattleState::AdjustingOperatorFacing)
     } else {
         None

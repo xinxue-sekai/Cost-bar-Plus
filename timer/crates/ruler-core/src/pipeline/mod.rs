@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 use crate::capture::{
     CaptureBackend, CaptureConfig, CapturedFrame, WindowInfo, create_backend,
 };
-use crate::pipeline::cursor::{ConsumerPolicy, Cursor, CursorRegistry};
+use crate::pipeline::cursor::{ConsumerPolicy, Cursor};
 use crate::pipeline::frame::{Frame, FrameId};
 use crate::pipeline::store::{FrameStore, SpillConfig, StoreError};
 use crate::pipeline::timing::{CaptureThrottle, capture_interval_from_delay_ms};
@@ -158,16 +158,6 @@ pub struct PipelineInfo {
     pub pipe_name: String,
 }
 
-/// Internal per-consumer state shared between the accept thread, sender
-/// thread, and janitor.
-#[allow(dead_code)]
-struct ConsumerEntry {
-    cursor: Arc<Cursor>,
-    /// Latest frame id that the capture thread has produced. The sender
-    /// thread reads this to decide whether to send a new frame.
-    latest_seen: AtomicU64,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct CaptureMeta {
     dimensions: (u32, u32),
@@ -204,7 +194,7 @@ struct PipelineInner {
     frame_budget_bytes: usize,
     /// Per-consumer state, keyed by an arbitrary consumer id (assigned at
     /// registration time).
-    consumers: Mutex<HashMap<u64, Arc<ConsumerEntry>>>,
+    consumers: Mutex<HashMap<u64, Arc<Cursor>>>,
     /// Condvar signalled whenever a new frame is pushed. Sender threads wait
     /// on this.
     frame_available: Condvar,
@@ -213,10 +203,6 @@ struct PipelineInner {
     /// waits on this (with timeout) to know when to attempt release.
     cursor_advanced: Condvar,
     cursor_advanced_lock: Mutex<()>,
-    /// Aggregate cursor registry, refreshed by the janitor. Reserved for
-    /// future observability endpoints.
-    #[allow(dead_code)]
-    cursor_registry: CursorRegistry,
     /// Dynamic capture target metadata, updated when capture succeeds or the
     /// backend reconnects.
     capture_meta: Mutex<CaptureMeta>,
@@ -321,12 +307,9 @@ impl PipelineInner {
     /// `latest` (i.e. it has not acknowledged up to `latest`).
     fn newest_needed_by_in_order(&self, latest: FrameId) -> bool {
         let consumers = self.consumers.lock().expect("consumers poisoned");
-        consumers.values().any(|entry| {
-            is_in_order(entry.cursor.policy())
-                && entry
-                    .cursor
-                    .releasable_upto()
-                    .is_none_or(|bound| bound < latest)
+        consumers.values().any(|cursor| {
+            is_in_order(cursor.policy())
+                && cursor.releasable_upto().is_none_or(|bound| bound < latest)
         })
     }
 
@@ -338,11 +321,11 @@ impl PipelineInner {
     fn release_consumed_frames(&self) -> usize {
         let consumers = self.consumers.lock().expect("consumers poisoned");
         let mut bound: Option<FrameId> = Some(FrameId::MAX);
-        for entry in consumers.values() {
-            if !is_in_order(entry.cursor.policy()) {
+        for cursor in consumers.values() {
+            if !is_in_order(cursor.policy()) {
                 continue;
             }
-            bound = match (bound, entry.cursor.releasable_upto()) {
+            bound = match (bound, cursor.releasable_upto()) {
                 (Some(current), Some(consumer_bound)) => Some(current.min(consumer_bound)),
                 _ => None,
             };
@@ -440,7 +423,6 @@ impl CapturePipeline {
             frame_available_lock: Mutex::new(()),
             cursor_advanced: Condvar::new(),
             cursor_advanced_lock: Mutex::new(()),
-            cursor_registry: CursorRegistry::new(),
             capture_meta: Mutex::new(CaptureMeta {
                 dimensions: dims,
                 window_info,
@@ -806,16 +788,12 @@ fn run_accept_loop(inner: Arc<PipelineInner>) {
         let consumer_id = next_consumer_id;
         next_consumer_id += 1;
         let cursor = Arc::new(Cursor::new(policy, start_frame_id));
-        let entry = Arc::new(ConsumerEntry {
-            cursor: Arc::clone(&cursor),
-            latest_seen: AtomicU64::new(start_frame_id),
-        });
 
         inner
             .consumers
             .lock()
             .expect("consumers poisoned")
-            .insert(consumer_id, Arc::clone(&entry));
+            .insert(consumer_id, Arc::clone(&cursor));
 
         let sender_inner = Arc::clone(&inner);
         let sender_cursor = Arc::clone(&cursor);
@@ -1060,9 +1038,8 @@ fn is_in_order(policy: ConsumerPolicy) -> bool {
 mod tests {
     use super::{
         CaptureBackend, CaptureMeta, CapturePipeline, CaptureRecoveryPolicy, CaptureThrottle,
-        ConsumerEntry, Cursor, CursorRegistry, FrameChannel, FrameStore, PipelineInfo,
-        PipelineInner, SpillConfig, WindowInfo, run_capture_loop_with_recovery,
-        run_in_order_sender, run_skip_to_latest_sender,
+        Cursor, FrameChannel, FrameStore, PipelineInfo, PipelineInner, SpillConfig, WindowInfo,
+        run_capture_loop_with_recovery, run_in_order_sender, run_skip_to_latest_sender,
     };
     use crate::analysis::scanner::PixelFormat;
     use crate::capture::CapturedFrame;
@@ -1114,7 +1091,6 @@ mod tests {
             frame_available_lock: Mutex::new(()),
             cursor_advanced: Condvar::new(),
             cursor_advanced_lock: Mutex::new(()),
-            cursor_registry: CursorRegistry::new(),
             capture_meta: Mutex::new(CaptureMeta {
                 dimensions,
                 window_info,
@@ -1161,13 +1137,11 @@ mod tests {
         start: FrameId,
     ) -> Arc<Cursor> {
         let cursor = Arc::new(Cursor::new(policy, start));
-        inner.consumers.lock().unwrap().insert(
-            id,
-            Arc::new(ConsumerEntry {
-                cursor: Arc::clone(&cursor),
-                latest_seen: AtomicU64::new(start),
-            }),
-        );
+        inner
+            .consumers
+            .lock()
+            .unwrap()
+            .insert(id, Arc::clone(&cursor));
         cursor
     }
 

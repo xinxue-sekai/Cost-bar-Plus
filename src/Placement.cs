@@ -26,7 +26,7 @@ internal sealed class Placement {
         if(Array.IndexOf(Directions,direction)<0)direction="unknown";
         if(row<1||column<1||row>99||column>99)row=column=0;
         if(row==0||!(rawX>=-1&&rawX<=1&&rawY>=-1&&rawY<=1))manualGrid=false;
-        if(photo!=null&&(photo.Length>170000||!photo.StartsWith("/9j/")))photo=null;
+        if(photo!=null&&(photo.Length>MapFrame.ThumbnailChars||!photo.StartsWith("/9j/")))photo=null;
     }
     public void Mark(double u,double v){
         x=Math.Round(u,5);y=Math.Round(v,5);row=column=0;manualGrid=false;rawX=rawY=-1;
@@ -155,6 +155,13 @@ internal sealed class FieldGrid {
 // Only the current candidate is retained. Scale before queuing. Encode one
 // small image only when a deployment is actually accepted by Tracker.
 internal sealed class MapFrame {
+    // Persistence limits differ by use: JPEG byte caps for Encode (thumbnail
+    // 480 px wide vs calibration up to 896 px wide) and base64 character caps
+    // for JSON strings (base64 expands bytes by 4/3). Do not interchange them.
+    public const int ThumbnailBytes=125000;
+    public const int CalibrationBytes=310000;
+    public const int ThumbnailChars=170000;
+    public const int CalibrationChars=415000;
     readonly int w,h;readonly byte[] data;
     public double Aspect;
     public MapFrame(Pixels p,bool calibration=false){
@@ -176,12 +183,12 @@ internal sealed class MapFrame {
             try{Marshal.Copy(data,0,bits.Scan0,data.Length);}finally{b.UnlockBits(bits);}
             using(var s=new MemoryStream()){
                 b.Save(s,ImageFormat.Jpeg);
-                return s.Length>(w>480?310000:125000)?null:Convert.ToBase64String(s.GetBuffer(),0,(int)s.Length);
+                return s.Length>(w>480?CalibrationBytes:ThumbnailBytes)?null:Convert.ToBase64String(s.GetBuffer(),0,(int)s.Length);
             }
         }
     }
     public static Bitmap Decode(string text){
-        if(string.IsNullOrEmpty(text)||text.Length>415000)return null;
+        if(string.IsNullOrEmpty(text)||text.Length>CalibrationChars)return null;
         try{
             var bytes=Convert.FromBase64String(text);
             if(bytes.Length<32||bytes[0]!=255||bytes[1]!=216)return null;

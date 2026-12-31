@@ -13,7 +13,6 @@ use std::sync::{
     mpsc::Receiver,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 use ruler_core::{
     Analyzer, PixelFormat,
@@ -25,8 +24,7 @@ use crate::{
     debug_recorder::DebugRecorder,
     telemetry::RunTelemetryStats,
     ui_state::{
-        ApiFrameRecord, ApiStateSnapshot, FrameDisplayMode, OverlayMode, ResetKind,
-        format_time_from_frames,
+        ApiFrameRecord, FrameDisplayMode, OverlayMode, ResetKind, format_time_from_frames,
     },
     worker::{SharedAppState, WorkerTimingSnapshot},
 };
@@ -663,14 +661,6 @@ fn display_total_with_cost_marker(
         display_total.push('*');
     }
     display_total
-}
-
-// Unused import suppressors for non-Windows builds.
-#[allow(dead_code)]
-fn _suppress_unused() {
-    let _ = PixelFormat::Rgba;
-    let _: Option<Instant> = None;
-    let _: Option<ApiStateSnapshot> = None;
 }
 
 #[cfg(test)]

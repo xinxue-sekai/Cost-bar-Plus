@@ -5,27 +5,18 @@ using System.Linq;
 using System.Reflection;
 using System.Threading;
 using RulerPlus;
-// Drive the actual stream reader without a game, mouse hook, or user files.
+// Drive the actual loop through an injectable timer-core fake: no game,
+// mouse hook, real timer process, or user files.
 class BattleTests {
     static void Must(bool ok,string label){if(!ok)throw new Exception(label);Console.WriteLine("PASS "+label);}
-    sealed class Wire:Stream {
+    sealed class Wire:ITimerCore {
         public Engine en;public Pixels banner;public bool disabled;
         int n;bool data;
         public int requests;
-        public override bool CanRead{get{return true;}}public override bool CanWrite{get{return true;}}public override bool CanSeek{get{return false;}}
-        public override long Position{get{return 0;}set{throw new NotSupportedException();}}
-        public override long Length{get{return 0;}}
-        public override void SetLength(long l){throw new NotSupportedException();}
-        public override long Seek(long l,SeekOrigin k){throw new NotSupportedException();}
-        public override void Flush(){}
-        public override void Write(byte[] b,int o,int nbytes){
-            data=(char)b[o]=='E';if(data)requests++;
-        }
-        public override int Read(byte[] b,int o,int count){
-            if(count!=48){
-                if(!data||count!=banner.Data.Length)throw new Exception("invalid wire data");
-                Buffer.BlockCopy(banner.Data,0,b,o,count);return count;
-            }
+        public int Start(byte[] error,int cap){return 0;}
+        public int Stop(){return 0;}
+        public int Poll(byte req,int[] header,byte[] pixels,int cap){
+            data=req==(byte)'E';if(data)requests++;
             n++;
             if(n==3&&!disabled)en.Messages.Enqueue(new Engine.Notice{Generation=en.Generation,Epoch=en.Epoch,Kind="add",
                 Value=Entry.Make(Clock.Manual(120),"skill","测试","增强","",false)});
@@ -34,18 +25,33 @@ class BattleTests {
             bool intro=n==1||n==13||n==14,game=n==2||n==4||n>=15;
             if(n>=16)en.Quit=true;
             int flags=intro?32:game?64:16;
-            int[] header={0x33524341,n>=13?0:152,0,30,banner.W,banner.H,n,n>=13?2:1,n>=5&&n<13?0:1,1,flags,data?banner.Data.Length:-1};
-            Buffer.BlockCopy(header,0,b,o,48);return 48;
+            int[] fields={0x33524341,n>=13?0:152,0,30,banner.W,banner.H,n,n>=13?2:1,n>=5&&n<13?0:1,1,flags,data?banner.Data.Length:-1};
+            Array.Copy(fields,0,header,0,12);
+            if(data){
+                if(pixels==null||cap<banner.Data.Length||pixels.Length<banner.Data.Length)throw new Exception("invalid wire data");
+                Buffer.BlockCopy(banner.Data,0,pixels,0,banner.Data.Length);
+            }
+            return 0;
         }
+        public int Status(byte[] buf,int cap){return -1;}
+        public int Command(byte[] json,int len){return 0;}
     }
     static void Feed(Rec rec,Pixels pix,string result,bool off){
         var e=new Engine();
         typeof(Engine).GetField("rec",BindingFlags.Instance|BindingFlags.NonPublic).SetValue(e,rec);
         typeof(Engine).GetField("init",BindingFlags.Instance|BindingFlags.NonPublic).SetValue(e,1);
-        var stream=new Wire{en=e,banner=pix,disabled=off};
-        e.Change(!off);e.Run(stream);
+        var wire=new Wire{en=e,banner=pix,disabled=off};
+        e.Core=wire;
+        e.Change(!off);
+        Must(e.Launch(),"inject fake timer core and launch");
+        long started=Engine.Now;
+        while(e.Running||e.Busy){
+            if(Engine.Now-started>15000)throw new Exception("timed out waiting for fake timer worker");
+            Thread.Sleep(5);
+        }
+        Must(e.WaitTimer(1000),"fake timer worker stopped");
         var records=e.Messages.ToArray();
-        if(off)Must(records.Length==0&&stream.requests==0,"recording disabled: no end frames or history");
+        if(off)Must(records.Length==0&&wire.requests==0,"recording disabled: no end frames or history");
         else{
             Must(records.Length==4&&records[0].Kind=="start"&&records[1].Kind=="add"&&records[2].Kind=="finish"&&
                 records[2].Generation==1&&records[2].Result==result&&records[3].Kind=="start"&&records[3].Generation==2,

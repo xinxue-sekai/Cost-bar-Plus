@@ -23,8 +23,13 @@ impl ResourceLocator {
         let exe_dir = env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(|parent| parent.to_path_buf()));
-        let working_dir = env::current_dir()
-            .unwrap_or_else(|_| exe_dir.clone().unwrap_or_else(|| project_root.clone()));
+        // The WinForms host loads this DLL in-process, so resources belong next
+        // to the main program executable rather than to the current directory
+        // or the build-time manifest directory.
+        let working_dir = exe_dir
+            .clone()
+            .or_else(|| env::current_dir().ok())
+            .unwrap_or_else(|| project_root.clone());
         let config_dir =
             env_path("ARKNIGHTS_RULER_CONFIG_DIR").unwrap_or_else(|| working_dir.clone());
         let config_path = env_path("ARKNIGHTS_RULER_CONFIG_PATH")
@@ -64,7 +69,7 @@ impl ResourceLocator {
 
         self.log_dir_override
             .clone()
-            .unwrap_or_else(|| self.data_dir.join("log"))
+            .unwrap_or_else(|| self.data_dir.join("timer-log"))
     }
 
     #[must_use]
@@ -172,10 +177,10 @@ mod tests {
     }
 
     #[test]
-    fn log_root_defaults_under_data_root() {
+    fn log_root_defaults_under_data_root_timer_log() {
         let locator = locator_for_test();
 
-        assert_eq!(locator.log_root_dir(None), PathBuf::from("C:/data/log"));
+        assert_eq!(locator.log_root_dir(None), PathBuf::from("C:/data/timer-log"));
     }
 
     #[test]

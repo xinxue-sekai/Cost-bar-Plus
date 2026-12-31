@@ -7,7 +7,6 @@ pub enum UiCommand {
     UseProfile {
         filename: String,
     },
-    #[allow(dead_code)]
     RenameProfile {
         old: String,
         new_base: String,

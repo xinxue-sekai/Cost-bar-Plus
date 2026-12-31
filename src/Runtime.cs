@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Web.Script.Serialization;
 using System.IO;
-using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Drawing;
@@ -71,8 +70,15 @@ internal sealed class Engine {
     public volatile bool Quit,Active,Online;
     public volatile Clock Latest;
     public volatile string Visual="等待战斗",Fault="",LogState="等待连接",OcrError="";
-    public int ShowRequested,TimerClosed;
+    public int TimerClosed,TimerClosedConnection;
     public volatile int Generation;
+    volatile TimerView timerUi=TimerView.Empty;
+    volatile string timerCommandError="";
+    public TimerView TimerUi{get{return timerUi;}}
+    public string TimerCommandError{get{return timerCommandError;}}
+    readonly ConcurrentQueue<TimerCommandItem> timerCommands=new ConcurrentQueue<TimerCommandItem>();
+    int timerCommandCount;
+    const int MaxTimerCommands=128;
     public readonly ConcurrentQueue<Notice> Messages=new ConcurrentQueue<Notice>();
     internal sealed class Notice {public string Kind,Result; public Entry Value; public int Generation,Epoch,Frames;}
     volatile bool menuWatch;
@@ -83,7 +89,7 @@ internal sealed class Engine {
     volatile bool recording;
     public bool Recording{get{return recording;}}
     int epoch;
-    readonly AutoResetEvent wake=new AutoResetEvent(false), enable=new AutoResetEvent(false);
+    readonly AutoResetEvent wake=new AutoResetEvent(false), enable=new AutoResetEvent(false), controlWake=new AutoResetEvent(false);
     public int Epoch{get{return Volatile.Read(ref epoch);}}
     long activity,deckUntil,denseUntil;
     volatile bool deckHeld;
@@ -98,8 +104,26 @@ internal sealed class Engine {
     public volatile bool KeepMap=true;
     volatile bool hold;
     string type="";long expected;
-    Process child;
-    public bool Running {get{var p=child;return p!=null&&!p.HasExited;}}
+    // Injectable timer core. Tests set Core before Launch; otherwise the
+    // single timer worker lazily creates NativeTimerCore on its own thread.
+    volatile ITimerCore core;
+    readonly ManualResetEvent workerDone=new ManualResetEvent(false);
+    volatile bool timerRunning,draining,stopTimer,waitingForWindow;
+    int linkId;
+    internal int[] WindowRetryDelays=new[]{2000,4000,8000};
+    internal Func<List<GameWindow>> WindowScan=GameWindow.Scan;
+    readonly object launchGate=new object();
+    public int Connection{get{return Volatile.Read(ref linkId);}}
+    public bool Draining{get{return draining;}}
+    public bool WaitingForWindow{get{return waitingForWindow&&timerUi!=null&&timerUi.mode=="WaitingForWindow";}}
+    public bool Running{get{return timerRunning;}}
+    public bool Busy{get{return timerRunning;}}
+    public ITimerCore Core{
+        get{return core;}
+        set{lock(launchGate){if(timerRunning)throw new InvalidOperationException("计时器运行中不能替换核心");core=value;}}
+    }
+    // Wait briefly for the single timer worker to finish native shutdown.
+    public bool WaitTimer(int ms){if(!timerRunning)return true;return workerDone.WaitOne(Math.Max(0,ms));}
     void ThreadFor(ThreadStart work){new Thread(work){IsBackground=true}.Start();}
     public void Start(){ThreadFor(Sample);ThreadFor(Recognize);}
     public void Change(bool on){
@@ -110,7 +134,11 @@ internal sealed class Engine {
         recording=on;Visual=on?"等待游戏操作":"记录已关";
         wake.Set();enable.Set();
     }
-    public void Stop(){Quit=true;Change(false);wake.Set();enable.Set();}
+    // Stop only the current timer connection; a later Launch() may reopen it.
+    // Mark the retiring instance immediately so it cannot be reused or fed
+    // commands while the worker drains into native Stop.
+    public void StopTimer(){draining=true;waitingForWindow=false;Online=false;Active=false;stopTimer=true;wake.Set();enable.Set();}
+    public void Stop(){Quit=true;draining=true;waitingForWindow=false;Online=false;Active=false;stopTimer=true;Change(false);wake.Set();enable.Set();}
     void ResetInput(){
         menuWatch=false;Interlocked.Exchange(ref menuPress,0);
         Gesture tap;while(menuClicks.TryDequeue(out tap)){}
@@ -118,29 +146,170 @@ internal sealed class Engine {
         Interlocked.Exchange(ref denseUntil,0);samples.Clear();
         Gesture stale;while(input.TryDequeue(out stale)){}
     }
-    public void Launch(){
-        if(Running)return;
-        var token=Guid.NewGuid().ToString("N");
-        var pipe=new NamedPipeServerStream("ACBR-"+token,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,65536,1024);
-        var info=new ProcessStartInfo(Path.Combine(Root,"ruler-timer.exe")){WorkingDirectory=Root,UseShellExecute=false};
-        info.EnvironmentVariables["ACBR_CLIENT_PIPE"]=token;
-        info.EnvironmentVariables["ARKNIGHTS_RULER_LOG_DIR"]=Path.Combine(Root,"timer-log");
-        try{
-            var wait=pipe.BeginWaitForConnection(null,null);
-            var owned=Process.Start(info);child=owned;TimerClosed=0;
-            ThreadFor(delegate{
+    public bool Launch(bool waitForWindow=false){
+        lock(launchGate){
+            if(Quit||timerRunning)return false;
+            int id=Interlocked.Increment(ref linkId);
+            Interlocked.Exchange(ref TimerClosed,0);
+            Fault="";Online=false;Active=false;draining=false;stopTimer=false;waitingForWindow=false;Latest=null;
+            timerUi=TimerView.Empty;timerCommandError="";
+            TimerCommandItem discard;while(timerCommands.TryDequeue(out discard)){}
+            Interlocked.Exchange(ref timerCommandCount,0);
+            ResetInput();
+            workerDone.Reset();
+            timerRunning=true;
+            ThreadFor(delegate{TimerWorker(id,waitForWindow);});
+            return true;
+        }
+    }
+    // Builds an API command from key/value pairs (e.g. "frames",75) and
+    // queues it for the single timer worker. Validation errors are reported
+    // immediately; native command errors land in TimerCommandError.
+    public bool TimerCommand(string type,params object[] pairs){
+        string error;
+        byte[] json=TimerCommands.Build(type,pairs,out error);
+        if(json==null){timerCommandError=error??"命令无效";return false;}
+        if(Quit||draining||!timerRunning||waitingForWindow){timerCommandError=waitingForWindow?"等待游戏窗口":"计时器未运行";return false;}
+        if(Interlocked.Increment(ref timerCommandCount)>MaxTimerCommands){
+            Interlocked.Decrement(ref timerCommandCount);
+            timerCommandError="命令队列已满";return false;
+        }
+        timerCommands.Enqueue(new TimerCommandItem{Json=json});
+        timerCommandError="";
+        controlWake.Set();
+        return true;
+    }
+    // Owned by the single timer worker: reusable pixel/header/status buffers
+    // plus independent fast status refresh (20 ms) and command dispatch.
+    sealed class LocalTimer {
+        public ITimerCore Call;
+        public readonly byte[] Pixels=new byte[2560*720*4];
+        public readonly int[] Header=new int[12];
+        readonly byte[] statusBuf=new byte[32768];
+        readonly TimerStatusParser parser=new TimerStatusParser();
+        readonly WaitHandle[] handles;
+        long nextStatus;
+        const int StatusIntervalMs=20;
+        public LocalTimer(Engine e){handles=new WaitHandle[]{e.wake,e.controlWake};}
+        public void Pump(Engine e){
+            TimerCommandItem item;
+            while(e.timerCommands.TryDequeue(out item)){
+                Interlocked.Decrement(ref e.timerCommandCount);
                 try{
-                    using(pipe){
-                        while(!wait.AsyncWaitHandle.WaitOne(200)){if(Quit||owned.HasExited)return;}
-                        pipe.EndWaitForConnection(wait);Run(pipe);
-                    }
-                }catch(IOException){}catch(Exception ex){if(!Quit)Fault="连接中断 · "+ex.Message;}
-                finally{
-                    Online=Active=false;Latest=null;ResetInput();
-                    if(!Quit){owned.WaitForExit(3000);Interlocked.Exchange(ref TimerClosed,1);}
+                    int rc=Call.Command(item.Json,item.Json.Length);
+                    if(rc<0)e.timerCommandError="命令执行失败（错误码 "+rc+"）";
+                }catch(Exception ex){e.timerCommandError="命令执行失败 · "+ex.Message;}
+            }
+            long now=Engine.Now;
+            if(now<nextStatus)return;
+            nextStatus=now+StatusIntervalMs;
+            try{
+                int rc=Call.Status(statusBuf,statusBuf.Length);
+                if(rc>0&&rc<=statusBuf.Length){
+                    TimerView view=parser.Parse(statusBuf,rc);
+                    if(view!=null)e.timerUi=view;
                 }
-            });
-        }catch{pipe.Dispose();throw;}
+            }catch{}
+        }
+        // Fast status/command pumping happens here without changing the
+        // original frame request cadence; an external wake still returns early.
+        public void Wait(Engine e,int ms){
+            long deadline=Engine.Now+Math.Max(1,ms);
+            while(true){
+                Pump(e);
+                if(e.Quit||e.stopTimer)return;
+                long now=Engine.Now;
+                if(now>=deadline)return;
+                long left=deadline-now;
+                long due=nextStatus-now;
+                int wait=(int)Math.Min(left,due>0?due:1);
+                if(wait<1)wait=1;
+                int signal=WaitHandle.WaitAny(handles,wait);
+                if(signal==0)return;
+            }
+        }
+    }
+    static readonly string WaitingMessage="等待游戏窗口，打开或还原游戏后会自动连接；可展开重新选择";
+    static TimerView WaitingView(){return new TimerView{mode="WaitingForWindow",message=WaitingMessage,time="00:00:00",frame="--",total="/--",displayMode="0_to_n-1",resetKind="Manual",lap=null,undo=false,blocked=false,cycle=0,scale=100,progress=0f,resetPulse=0,profiles=new TimerProfile[0]};}
+    void EnterWaitingForWindow(){
+        Online=false;Active=false;Latest=null;Fault="";LogState="等待游戏窗口";
+        TimerCommandItem discard;while(timerCommands.TryDequeue(out discard)){}
+        Interlocked.Exchange(ref timerCommandCount,0);
+        timerUi=WaitingView();waitingForWindow=true;
+    }
+    int WaitingDelay(int attempt){
+        int[] delays=WindowRetryDelays;if(delays==null||delays.Length==0)delays=new[]{2000,4000,8000};
+        int ms=delays[Math.Min(Math.Max(0,attempt),delays.Length-1)];return ms<1?1:ms;
+    }
+    bool HasAvailableGameWindow(){
+        try{
+            Func<List<GameWindow>> scan=WindowScan;List<GameWindow> windows=scan!=null?scan():GameWindow.Scan();
+            if(windows==null)return false;
+            foreach(var w in windows){if(w==null||!w.Exists||w.Minimized)continue;if(w.Game=="window")return true;}
+        }catch{return true;}
+        return false;
+    }
+    bool WaitCancellable(int ms){
+        long deadline=Now+Math.Max(0,ms);
+        while(true){
+            if(Quit||stopTimer)return false;long left=deadline-Now;if(left<=0)return true;
+            int wait=(int)Math.Min(left,1000);if(wake.WaitOne(wait))continue;
+        }
+    }
+    void TimerWorker(int id,bool allowWait){
+        ITimerCore call=null;
+        var s=new LocalTimer(this);
+        bool started=false;
+        try{
+            try{
+                call=core;
+                if(call==null){call=new NativeTimerCore();core=call;}
+            }catch(Exception ex){Fault=TimerText.Clamp("计时核心不可用 · "+ex.Message,240);return;}
+            s.Call=call;
+            var err=new byte[1024];
+            bool waitingNow=false;int attempt=0;
+            while(true){
+                if(Quit||stopTimer)return;
+                if(waitingNow&&!HasAvailableGameWindow()){
+                    if(!WaitCancellable(WaitingDelay(attempt++)))return;
+                    continue;
+                }
+                int rc;
+                try{rc=call.Start(err,err.Length);}
+                catch(Exception ex){Fault=TimerText.Clamp("计时核心启动失败 · "+ex.Message,240);return;}
+                if(rc==-5&&allowWait){
+                    if(Quit||stopTimer)return;
+                    if(!waitingNow){waitingNow=true;EnterWaitingForWindow();}
+                    if(!WaitCancellable(WaitingDelay(attempt++)))return;
+                    continue;
+                }
+                if(rc<0){
+                    string detail=TimerText.Nul(err);
+                    Fault=TimerText.Clamp(detail==""?"计时核心启动失败（错误码 "+rc+"）":detail,240);
+                    return;
+                }
+                started=true;break;
+            }
+            timerUi=TimerView.Empty;LogState="等待连接";waitingForWindow=false;Online=true;
+            RunLocal(s);
+        }catch(Exception ex){
+            if(!Quit&&!stopTimer)Fault=TimerText.Clamp("计时核心中断 · "+ex.Message,240);
+        }finally{
+            bool current=Volatile.Read(ref linkId)==id;
+            if(current){
+                draining=true;
+                Online=false;Active=false;Latest=null;timerUi=TimerView.Empty;
+                waitingForWindow=false;
+                ResetInput();
+            }
+            if(call!=null&&started){try{call.Stop();}catch{}}
+            if(current&&!Quit){
+                Interlocked.Exchange(ref TimerClosedConnection,id);
+                Interlocked.Exchange(ref TimerClosed,1);
+            }
+            workerDone.Set();
+            timerRunning=false;
+        }
     }
     void Config(){
         expected=0;type="";
@@ -218,13 +387,6 @@ internal sealed class Engine {
         }
     }
     public static bool Usable(Clock t){return t!=null&&Now-t.Seen<800&&t.Width>0&&t.Height>0;}
-    static void ReadAll(Stream stream,byte[] b){
-        int offset=0;
-        while(offset<b.Length){
-            int count=stream.Read(b,offset,b.Length-offset);if(count==0)throw new EndOfStreamException();
-            offset+=count;
-        }
-    }
     volatile Rec rec;
     int init;
     void Prepare(){
@@ -414,11 +576,12 @@ internal sealed class Engine {
             }catch(Exception ex){tracker.Reset();placement.Reset();prev=null;pendingButton=null;OcrError="识别异常 · "+ex.Message;}
         }
     }
-    internal void Run(Stream stream){
+    void RunLocal(LocalTimer s){
         int seen=-1,session=-1,started=-1;
         var battle=new BattleWatch();
         var pix=new Pixels();
-        var header=new byte[48];var req=new byte[1];var fields=new int[12];
+        var fields=s.Header;
+        byte req;
         long resolve=0,panel=0,priorAt=0,nextDrag=0,nextPreview=0;
         Action reset=delegate{ResetInput();pix.CardPitch=0;resolve=panel=priorAt=nextDrag=nextPreview=0;};
         Action<string,int> finish=delegate(string reason,int epoch){
@@ -427,7 +590,9 @@ internal sealed class Engine {
                 Messages.Enqueue(new Notice{Kind="finish",Result=reason,Frames=battle.Frames,Generation=Generation,Epoch=epoch});
             }
         };
-        while(!Quit){
+        while(!Quit&&!stopTimer){
+            s.Pump(this);
+            if(Quit||stopTimer)break;
             long now=Now;int version=Epoch;
             if(seen!=version){reset();battle.ClearMenu();seen=version;}
             bool on=recording;
@@ -447,13 +612,16 @@ internal sealed class Engine {
             bool snapshot=Volatile.Read(ref capture)!=0;
             bool press=Interlocked.Exchange(ref menuPress,0)!=0;
             bool inspect=!snapshot&&on&&!deck&&battle.NeedFrame(now,press);
-            req[0]=(byte)(snapshot?'S':!on?'C':inspect?'E':drag?'D':burst?'M':want?'P':'R');
-            stream.Write(req,0,1);ReadAll(stream,header);Buffer.BlockCopy(header,0,fields,0,48);
+            req=(byte)(snapshot?'S':!on?'C':inspect?'E':drag?'D':burst?'M':want?'P':'R');
+            int rc=s.Call.Poll(req,fields,s.Pixels,s.Pixels.Length);
+            if(Quit||stopTimer)break;
+            if(rc==1)break;
+            if(rc<0){Fault="计时核心轮询失败（错误码 "+rc+"）";break;}
             int width=fields[4],height=fields[5],len=fields[11];
             // A request between captured frames returns -1. Counting it as a
             // card sample can starve the short post-drop confirmation window.
             if(drag&&!snapshot&&len>0)nextDrag=now+(dense?23:deckHeld?48:39);
-            if(fields[0]!=0x33524341||width<0||height<0||width>2560||height>720||len< -1||
+            if(fields[0]!=0x33524341||width<0||height<0||width>2560||height>720||len< -1||len>s.Pixels.Length||
                 (len>0&&(!want&&!snapshot&&!inspect||len!=width*height*4)))throw new InvalidDataException("计时画面无效");
             // Read menu clicks against the frame BEFORE the release. A long
             // press can request another reference while the button is down.
@@ -463,7 +631,7 @@ internal sealed class Engine {
             if(len>0&&inspect){
                 var screen=battle.Screen;screen.W=width;screen.H=height;screen.Stride=width*4;
                 if(screen.Data==null||screen.Data.Length!=len)screen.Data=new byte[len];
-                ReadAll(stream,screen.Data);
+                Buffer.BlockCopy(s.Pixels,0,screen.Data,0,len);
                 if(freshClick){
                     battle.Received(now);
                     ReadMenuClicks(battle,context,version,now);
@@ -471,9 +639,9 @@ internal sealed class Engine {
             }else if(len>0){
                 pix.W=width;pix.H=height;pix.Stride=width*4;
                 if(pix.Data==null||pix.Data.Length!=len)pix.Data=new byte[len];
-                ReadAll(stream,pix.Data);
+                Buffer.BlockCopy(s.Pixels,0,pix.Data,0,len);
             }
-            if((fields[10]&1)!=0)Interlocked.Exchange(ref ShowRequested,1);
+            if(Quit||stopTimer)break;
             bool fresh=fields[9]!=0,active=fields[8]!=0&&fresh;
             var t=new Clock{Elapsed=fields[1],Logical=fields[2],Total=fields[3],Width=width,Height=height,
                 Seen=Now,Running=active,State=active?"battle":"idle"};
@@ -520,12 +688,12 @@ internal sealed class Engine {
                 }else if(!active||Now-Interlocked.Read(ref captureTime)>1800){
                     Interlocked.Exchange(ref capture,0);
                     Snapshots.Enqueue(new Snapshot{Error="没有获取到战场。请暂停游戏、收起干员面板后重试。"});
-                }else wake.WaitOne(42);
+                }else s.Wait(this,42);
                 continue;
             }
             if(!recording||!on||version!=Epoch||(!active&&!monitor)||!Usable(t)){
                 Visual=recording?"等待战斗":"记录已关";
-                wake.WaitOne(active?44:recording?62:140);continue;
+                s.Wait(this,active?44:recording?62:140);continue;
             }
             if(started!=Generation&&battle.Present){started=Generation;Messages.Enqueue(new Notice{Kind="start",Generation=Generation,Epoch=version});}
             try{
@@ -540,8 +708,8 @@ internal sealed class Engine {
                     if(entering)enable.Set();
                 }
                 var win=target;
-                if(inspect||!active){wake.WaitOne(25);continue;}
-                if(win==null){Visual="请将游戏切到前台";wake.WaitOne(42);continue;}
+                if(inspect||!active){s.Wait(this,25);continue;}
+                if(win==null){Visual="请将游戏切到前台";s.Wait(this,42);continue;}
                 if(len>=0&&Target.GetForegroundWindow()==win.Root){
                     Point pos;var cursor=Target.GetCursorPos(out pos)&&win.Area.Contains(pos)?win.Map(pos):PointF.Empty;
                     bool dragging=deck&&((fields[10]&14)!=8||deckHeld);
@@ -562,11 +730,10 @@ internal sealed class Engine {
                     QueueFrame(o,at,version,context,fields[10]&14,stamp);
                 }else if(!want)Visual="等待操作";
                 Fault="";
-            }catch(Exception x){Fault="画面识别暂停 · "+x.Message;reset();wake.WaitOne(400);}
+            }catch(Exception x){Fault="画面识别暂停 · "+x.Message;reset();s.Wait(this,400);}
             int interval=burst?(fields[6]>14?1:dense?9:12):want?(recent?31:100):50;
-            wake.WaitOne(Math.Max(1,interval-(int)(Now-now)));
+            s.Wait(this,Math.Max(1,interval-(int)(Now-now)));
         }
-        req[0]=(byte)'Q';stream.Write(req,0,1);
     }
     void ReadMenuClicks(BattleWatch battle,int context,int version,long now){
         Gesture tap;

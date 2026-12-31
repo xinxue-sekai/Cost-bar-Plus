@@ -35,11 +35,7 @@ fn read_pixel(
         return None;
     }
 
-    let bytes_per_pixel = match format {
-        PixelFormat::Rgba => 4,
-        PixelFormat::Bgr => 3,
-        PixelFormat::Bgra => 4,
-    };
+    let bytes_per_pixel = crate::pipeline::frame::bytes_per_pixel(format) as usize;
     let stride = width as usize * bytes_per_pixel;
     let buffer_row = (height as i32 - 1 - y) as usize;
     let offset = buffer_row * stride + x as usize * bytes_per_pixel;
@@ -177,50 +173,48 @@ pub fn get_raw_filled_pixel_width(
         }
     }
 
-    if filled_width == 0 {
-        if r_end > MASKED_MAX_BRIGHTNESS
-            || g_end > MASKED_MAX_BRIGHTNESS
-            || b_end > MASKED_MAX_BRIGHTNESS
-        {
-        } else {
-            let is_end_pixel_masked_white = r_end > MASKED_WHITE_THRESHOLD
-                && g_end > MASKED_WHITE_THRESHOLD
-                && b_end > MASKED_WHITE_THRESHOLD;
+    if filled_width == 0
+        && r_end <= MASKED_MAX_BRIGHTNESS
+        && g_end <= MASKED_MAX_BRIGHTNESS
+        && b_end <= MASKED_MAX_BRIGHTNESS
+    {
+        let is_end_pixel_masked_white = r_end > MASKED_WHITE_THRESHOLD
+            && g_end > MASKED_WHITE_THRESHOLD
+            && b_end > MASKED_WHITE_THRESHOLD;
 
-            if is_end_pixel_masked_white {
-                filled_width = total_width;
-            } else {
-                for x in (validity_x1..(x2 - 1)).rev() {
-                    let (r, g, b, a) = read_pixel(buffer, width, height, format, x, y_mid)?;
-                    if a != ALPHA_OPAQUE
-                        || !is_pixel_grayscale(r, g, b)
-                        || r > MASKED_MAX_BRIGHTNESS
-                        || g > MASKED_MAX_BRIGHTNESS
-                        || b > MASKED_MAX_BRIGHTNESS
-                    {
-                        filled_width = 0;
-                        break;
-                    }
-                    if r > MASKED_WHITE_THRESHOLD
-                        && g > MASKED_WHITE_THRESHOLD
-                        && b > MASKED_WHITE_THRESHOLD
-                    {
-                        filled_width = x - x1 + 1;
-                        break;
-                    }
+        if is_end_pixel_masked_white {
+            filled_width = total_width;
+        } else {
+            for x in (validity_x1..(x2 - 1)).rev() {
+                let (r, g, b, a) = read_pixel(buffer, width, height, format, x, y_mid)?;
+                if a != ALPHA_OPAQUE
+                    || !is_pixel_grayscale(r, g, b)
+                    || r > MASKED_MAX_BRIGHTNESS
+                    || g > MASKED_MAX_BRIGHTNESS
+                    || b > MASKED_MAX_BRIGHTNESS
+                {
+                    filled_width = 0;
+                    break;
                 }
-                if filled_width == 0 && validity_x1 > x1 {
-                    let (r, g, b, a) = read_pixel(buffer, width, height, format, x1, y_mid)?;
-                    if a == ALPHA_OPAQUE
-                        && r > MASKED_WHITE_THRESHOLD
-                        && g > MASKED_WHITE_THRESHOLD
-                        && b > MASKED_WHITE_THRESHOLD
-                        && r <= MASKED_MAX_BRIGHTNESS
-                        && g <= MASKED_MAX_BRIGHTNESS
-                        && b <= MASKED_MAX_BRIGHTNESS
-                    {
-                        filled_width = 1;
-                    }
+                if r > MASKED_WHITE_THRESHOLD
+                    && g > MASKED_WHITE_THRESHOLD
+                    && b > MASKED_WHITE_THRESHOLD
+                {
+                    filled_width = x - x1 + 1;
+                    break;
+                }
+            }
+            if filled_width == 0 && validity_x1 > x1 {
+                let (r, g, b, a) = read_pixel(buffer, width, height, format, x1, y_mid)?;
+                if a == ALPHA_OPAQUE
+                    && r > MASKED_WHITE_THRESHOLD
+                    && g > MASKED_WHITE_THRESHOLD
+                    && b > MASKED_WHITE_THRESHOLD
+                    && r <= MASKED_MAX_BRIGHTNESS
+                    && g <= MASKED_MAX_BRIGHTNESS
+                    && b <= MASKED_MAX_BRIGHTNESS
+                {
+                    filled_width = 1;
                 }
             }
         }

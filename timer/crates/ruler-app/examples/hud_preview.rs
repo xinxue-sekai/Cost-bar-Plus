@@ -78,10 +78,18 @@ fn render_png(window: &Rc<MinimalSoftwareWindow>, w: usize, h: usize, path: &str
         });
     }
 
-    let h = if matches!(path, "hud_running.png" | "hud_waiting.png" | "hud_max.png") {
-        (w as f32 * 56.0 / 210.0).round() as usize
-    } else {
-        h
+    // Offline-only crop: drop the idle hover-toolbar band below the content
+    // (same idea as the pure-timer previews cropping to the 56px panel).
+    let crop_logical = match path {
+        "hud_running.png" | "hud_waiting.png" | "hud_max.png" => Some(56.0),
+        "hud_assist_hint.png" => Some(144.0), // 56 + 88
+        "hud_assist_full_nomap.png" | "hud_assist_long_urgent.png" => Some(176.0), // 56 + 120
+        "hud_assist_full_map.png" => Some(252.0), // 56 + 196
+        _ => None,
+    };
+    let h = match crop_logical {
+        Some(logical) => (w as f32 * logical / 210.0).round() as usize,
+        None => h,
     };
     let mut rgb = Vec::with_capacity(w * h * 3);
     for px in &buffer[..w * h] {
@@ -142,6 +150,102 @@ fn main() {
 
     hud.set_force_controls(true);
     render_png(&hud_window, hw, hh, "hud_controls.png");
+
+    // ----- optional assist-block scenarios -----
+    // Pure timing is already covered by hud_running.png / hud_controls.png.
+    // Set RULER_PREVIEW_ASSIST=all (or a comma list of
+    // hint,full-map,full-nomap,long) to render the assist states below.
+    // Must match ASSIST_H_* / LOGICAL_H in src/overlay/platform/mod.rs.
+    const BASE_LOGICAL_H: f32 = 82.0;
+    const HINT_LOGICAL_H: f32 = 88.0;
+    const FULL_LOGICAL_H: f32 = 120.0;
+    const FULL_MAP_LOGICAL_H: f32 = 196.0;
+    if let Ok(selection) = std::env::var("RULER_PREVIEW_ASSIST") {
+        let pick = |name: &str| {
+            selection == "all" || selection.split(',').any(|part| part.trim() == name)
+        };
+        hud.set_force_controls(false);
+
+        let render_assist =
+            |hud_window: &Rc<MinimalSoftwareWindow>, logical_h: f32, file: &str| {
+                let ph = (logical_h * scale).round() as usize;
+                hud_window.set_size(PhysicalSize::new(hw as u32, ph as u32));
+                render_png(hud_window, hw, ph, file);
+            };
+
+        if pick("hint") {
+            hud.set_assist_visible(true);
+            hud.set_assist_mode(1);
+            hud.set_assist_urgent(false);
+            hud.set_assist_status("记录中 · 等待操作".into());
+            hud.set_assist_cue("2.3 秒  01:25:24  重装  部署".into());
+            hud.set_assist_detail("".into());
+            hud.set_assist_tail("接着 01:32:00 医疗 开启技能".into());
+            hud.set_assist_map_ready(false);
+            render_assist(&hud_window, BASE_LOGICAL_H + HINT_LOGICAL_H, "hud_assist_hint.png");
+        }
+
+        if pick("full-map") {
+            hud.set_assist_visible(true);
+            hud.set_assist_mode(2);
+            hud.set_assist_urgent(false);
+            hud.set_assist_status("记录中 · 2.3 秒".into());
+            hud.set_assist_cue("2.3 秒  01:25:24  重装  部署".into());
+            hud.set_assist_detail("D5 · 朝右".into());
+            hud.set_assist_tail("接着 01:32:00 医疗 开启技能".into());
+            hud.set_assist_map(load_map_preview());
+            hud.set_assist_map_ready(true);
+            render_assist(
+                &hud_window,
+                BASE_LOGICAL_H + FULL_MAP_LOGICAL_H,
+                "hud_assist_full_map.png",
+            );
+        }
+
+        if pick("full-nomap") {
+            hud.set_assist_visible(true);
+            hud.set_assist_mode(2);
+            hud.set_assist_urgent(false);
+            hud.set_assist_status("记录中 · 等待操作".into());
+            hud.set_assist_cue("2.3 秒  01:25:24  重装  部署".into());
+            hud.set_assist_detail("D5 · 朝右".into());
+            hud.set_assist_tail("接着 01:32:00 医疗 开启技能".into());
+            hud.set_assist_map_ready(false);
+            render_assist(
+                &hud_window,
+                BASE_LOGICAL_H + FULL_LOGICAL_H,
+                "hud_assist_full_nomap.png",
+            );
+        }
+
+        if pick("long") {
+            hud.set_assist_visible(true);
+            hud.set_assist_mode(2);
+            hud.set_assist_urgent(true);
+            hud.set_assist_status("记录中 · 紧急提示".into());
+            hud.set_assist_cue(
+                "紧急：敌方重装单位正在突破蓝门，请立即在关键路口部署重装干员并开启技能阻挡".into(),
+            );
+            hud.set_assist_detail("D5 · 朝右 · 冷却 3.2s".into());
+            hud.set_assist_tail(
+                "这是超长次提示，用于检查单行省略：剩余费用 99，可部署位 4，建议优先清理高台术师，随后补上医疗与输出。"
+                    .into(),
+            );
+            hud.set_assist_map_ready(false);
+            render_assist(
+                &hud_window,
+                BASE_LOGICAL_H + FULL_LOGICAL_H,
+                "hud_assist_long_urgent.png",
+            );
+        }
+
+        // Restore collapsed pure-timer state for any later renders.
+        hud.set_assist_visible(false);
+        hud.set_assist_mode(0);
+        hud.set_assist_map_ready(false);
+        hud_window.set_size(PhysicalSize::new(hw as u32, hh as u32));
+    }
+
     if std::env::var_os("RULER_PREVIEW_HUD_ONLY").is_some() {
         return;
     }
@@ -291,6 +395,25 @@ fn main() {
         .window()
         .try_dispatch_event(WindowEvent::WindowActiveChanged(true));
     render_png(&wizard_window, ww, wh, "wizard.png");
+}
+
+/// 160x90 RGBA map preview: optional raw RGBA file via
+/// `RULER_PREVIEW_MAP_RGBA=<path>`, otherwise the synthetic placeholder.
+fn load_map_preview() -> slint::Image {
+    if let Ok(path) = std::env::var("RULER_PREVIEW_MAP_RGBA") {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes.len() == 160 * 90 * 4 {
+                let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(160, 90);
+                buffer.make_mut_bytes().copy_from_slice(&bytes);
+                return slint::Image::from_rgba8(buffer);
+            }
+            eprintln!(
+                "RULER_PREVIEW_MAP_RGBA ignored: expected 160x90 RGBA ({} bytes)",
+                bytes.len()
+            );
+        }
+    }
+    synthetic_preview(160, 90)
 }
 
 /// A small synthetic RGBA gradient standing in for a live capture preview.

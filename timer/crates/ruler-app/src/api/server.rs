@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    io::Write,
+    io::{Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
         Arc,
@@ -18,6 +18,7 @@ use super::response::{error_response, handle_client_text, snapshot_json};
 use crate::{commands::UiCommand, worker::SharedAppState};
 
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HTTP_REQUEST_BYTES: usize = 8192;
 
 pub(super) fn spawn_api_thread(
     bind_address: String,
@@ -140,8 +141,8 @@ fn run_api_server(
 }
 
 fn respond_with_snapshot(stream: &mut TcpStream, state: &SharedAppState) -> std::io::Result<()> {
+    let request = read_request_head(stream)?;
     let json = snapshot_json(state).into_bytes();
-    let request = peek_request(stream)?;
     let cors_header = allowed_cors_origin(&request)
         .map(|origin| format!("Access-Control-Allow-Origin: {origin}\r\n"))
         .unwrap_or_default();
@@ -157,10 +158,32 @@ fn respond_with_snapshot(stream: &mut TcpStream, state: &SharedAppState) -> std:
     Ok(())
 }
 
-fn peek_request(stream: &mut TcpStream) -> std::io::Result<String> {
-    let mut buffer = [0_u8; 2048];
-    let bytes_read = stream.peek(&mut buffer)?;
-    Ok(String::from_utf8_lossy(&buffer[..bytes_read]).into_owned())
+/// Consume a complete, bounded HTTP request header so closing the socket
+/// after the response does not trigger a TCP reset on Windows.
+fn read_request_head(stream: &mut TcpStream) -> std::io::Result<String> {
+    let mut data = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        let remaining = MAX_HTTP_REQUEST_BYTES.saturating_sub(data.len());
+        let take = read.min(remaining);
+        data.extend_from_slice(&chunk[..take]);
+        if data.windows(4).any(|window| window == b"\r\n\r\n")
+            || data.windows(2).any(|window| window == b"\n\n")
+        {
+            break;
+        }
+        if take < read || data.len() >= MAX_HTTP_REQUEST_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP request header too large",
+            ));
+        }
+    }
+    Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
 fn allowed_cors_origin(request: &str) -> Option<&str> {
@@ -323,7 +346,66 @@ fn remember_payload(recent_payloads: &mut VecDeque<String>, payload: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_cors_origin, websocket_origin_allowed};
+    use super::{
+        allowed_cors_origin, respond_with_snapshot, websocket_origin_allowed,
+    };
+    use crate::worker::SharedAppState;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::Arc,
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn http_snapshot_consumes_request_and_closes_cleanly_on_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test port");
+        let address = listener.local_addr().expect("local addr");
+        let state = Arc::new(SharedAppState::default());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept loopback client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .expect("write timeout");
+            respond_with_snapshot(&mut stream, &state).expect("respond with snapshot");
+        });
+
+        let mut client = TcpStream::connect(address).expect("connect loopback");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("client read timeout");
+        client
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\n\r\n",
+            )
+            .expect("write request");
+        client.flush().expect("flush request");
+
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .expect("response should end with clean EOF, not reset");
+        server.join().expect("server thread");
+
+        let text = String::from_utf8(response).expect("utf8 response");
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Access-Control-Allow-Origin: http://localhost:3000\r\n"));
+        assert!(text.contains("Connection: close\r\n"));
+        let (head, body) = text.split_once("\r\n\r\n").expect("header separator");
+        let content_length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .expect("content length")
+            .parse()
+            .expect("numeric content length");
+        assert_eq!(body.len(), content_length);
+        let value: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(value["apiVersion"], 2);
+    }
 
     #[test]
     fn cors_only_reflects_loopback_origins() {

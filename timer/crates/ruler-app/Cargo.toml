@@ -2,30 +2,26 @@
 name = "ruler-app"
 version = "2.3.2"
 edition = "2021"
+autobins = false
+autoexamples = false
+
+[lib]
+name = "ruler_timer"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Keep ICU4X diagnostic output on the `log` facade instead of debug-build stderr.
 icu_provider = { version = "2", default-features = false, features = ["logging"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-log = "0.4"
+log = { version = "0.4", features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 ruler-core = { path = "../ruler-core" }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-slint = { version = "1.16", default-features = false, features = [
-    "compat-1-2",
-    "std",
-    "renderer-software",
-    "unstable-fontique-08",
-] }
 tungstenite = "0.24"
 uuid = { version = "1", features = ["v4"] }
-
-[build-dependencies]
-image = { version = "0.25", default-features = false, features = ["ico", "png"] }
-slint-build = "1.16"
-winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 netstat2 = "0.11.2"

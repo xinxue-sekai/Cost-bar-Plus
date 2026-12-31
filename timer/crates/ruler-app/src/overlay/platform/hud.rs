@@ -23,10 +23,10 @@ use slint::{
 };
 
 use super::geometry::{
-    advance_displayed_progress, compute_reset_phase, initial_geometry,
-    outer_area_should_pass_through_at,
+    advance_displayed_progress, assist_logical_height, compute_reset_phase, initial_geometry,
+    outer_area_should_pass_through_at, placed_origin, total_logical_height,
 };
-use super::{menu, LOGICAL_H, LOGICAL_PANEL_H, LOGICAL_W, OVERLAY_TIMER_INTERVAL_MS};
+use super::{menu, LOGICAL_PANEL_H, LOGICAL_W, OVERLAY_TIMER_INTERVAL_MS};
 use crate::overlay::OverlayError;
 use crate::{
     commands::UiCommand,
@@ -43,8 +43,9 @@ use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BitBlt, CreateRectRgn, DeleteDC, DeleteObject, InvalidateRect, SetWindowRgn, HBITMAP,
-            HDC, HGDIOBJ, SRCCOPY,
+            BitBlt, CreateRectRgn, DeleteDC, DeleteObject, GetMonitorInfoW, InvalidateRect,
+            MonitorFromWindow, SetWindowRgn, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST, SRCCOPY,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -55,13 +56,15 @@ use windows::{
             Shell::NOTIFYICONDATAW,
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-                GetMessageW, GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostMessageW,
-                PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-                ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-                HICON, HMENU, IDC_ARROW, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
-                WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+                GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, LoadCursorW,
+                PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW,
+                SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CREATESTRUCTW,
+                CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HMENU, IDC_ARROW, MSG, SM_CXSCREEN,
+                SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+                WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST,
+                WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOPMOST,
+                WS_POPUP, WS_VISIBLE,
             },
         },
     },
@@ -116,6 +119,15 @@ pub(super) struct WindowState {
     drag_origin: POINT,
     window_origin: POINT,
     tracking_leave: bool,
+    // Assist block layout (logical height currently applied to the window;
+    // 0 = collapsed pure timer). The panel-home origin is what collapsing
+    // returns to; expanding derives the window top from it without drift.
+    assist_h: f32,
+    anchor_left: i32,
+    anchor_top: i32,
+    // Map thumbnail cache: converted only when `map_id` changes.
+    map_cache_id: u64,
+    map_cache: Option<slint::Image>,
 }
 
 impl Drop for WindowState {
@@ -222,6 +234,11 @@ pub(crate) fn run(
             drag_origin: POINT::default(),
             window_origin: POINT::default(),
             tracking_leave: false,
+            assist_h: 0.0,
+            anchor_left: left,
+            anchor_top: top,
+            map_cache_id: 0,
+            map_cache: None,
         });
         let state_ptr = Box::into_raw(window_state);
 
@@ -341,6 +358,7 @@ fn wire_callbacks(
         }
     });
     hud.on_open_update(crate::bridge::show);
+    hud.on_expand_clicked(crate::bridge::show);
     hud.on_bg_pressed({
         let drag_on_bg = Rc::clone(drag_on_bg);
         move || drag_on_bg.set(true)
@@ -475,13 +493,18 @@ unsafe fn tick(hwnd: HWND) {
         return;
     };
     let snapshot = state.state.snapshot();
+    let assist = crate::bridge::assist();
 
     let want_mult = f32::from(snapshot.ui.overlay_scale_pct) / 100.0;
     if (want_mult - state.scale_mult).abs() > 0.001 {
         apply_scale(hwnd, state, want_mult);
     }
 
-    sync_properties(state, &snapshot.ui);
+    sync_properties(state, &snapshot.ui, assist.as_deref());
+    let want_assist_h = desired_assist_height(assist.as_deref());
+    if (want_assist_h - state.assist_h).abs() > 0.001 {
+        resize_for_layout(hwnd, state, want_assist_h);
+    }
     advance_reset_anim(state, &snapshot.ui);
 
     let w = state.buf_w;
@@ -492,13 +515,12 @@ unsafe fn tick(hwnd: HWND) {
         renderer.render(buffer, w);
     });
     let controls = state.tracking_leave && matches!(snapshot.ui.mode, OverlayMode::Running);
+    // Region always covers the panel plus the assist block when shown; the
+    // hover toolbar band is added only while controls are revealed.
+    let content_h = ((LOGICAL_PANEL_H + state.assist_h) * state.scale).round() as i32;
     let clip = (
         w as i32,
-        if controls {
-            h as i32
-        } else {
-            (LOGICAL_PANEL_H * state.scale).round() as i32
-        },
+        if controls { h as i32 } else { content_h },
     );
     if state.clip != clip {
         state.clip = clip;
@@ -515,49 +537,170 @@ unsafe fn tick(hwnd: HWND) {
     }
 }
 
-unsafe fn apply_scale(hwnd: HWND, state: &mut WindowState, new_mult: f32) {
-    let effective = state.base_scale * new_mult;
-    let width = (LOGICAL_W * effective).round() as i32;
-    let height = (LOGICAL_H * effective).round() as i32;
-
-    // Rebuild the framebuffer DIB at the new physical size.
-    let _ = DeleteDC(state.mem_dc);
-    let _ = DeleteObject(HGDIOBJ(state.dib.0));
-    if let Some((mem_dc, dib, bits)) = create_dib(width, height) {
-        state.mem_dc = mem_dc;
-        state.dib = dib;
-        state.bits = bits;
-        state.buf_w = width as usize;
-        state.buf_h = height as usize;
+/// Work area `(left, top, right, bottom)` of the monitor the HUD currently
+/// lives on (supports negative-coordinate secondary monitors). Falls back to
+/// the primary work area, then to the primary screen bounds.
+fn work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !monitor.0.is_null() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let rect = info.rcWork;
+                if rect.right > rect.left && rect.bottom > rect.top {
+                    return (rect.left, rect.top, rect.right, rect.bottom);
+                }
+            }
+        }
+        let mut rect = RECT::default();
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rect as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok();
+        if ok && rect.right > rect.left && rect.bottom > rect.top {
+            return (rect.left, rect.top, rect.right, rect.bottom);
+        }
+        (
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN),
+        )
     }
+}
 
-    state.scale = effective;
-    state.hud.set_galaxy(state.icons.galaxy.panel(
-        width as u32,
-        (LOGICAL_PANEL_H * effective).round() as u32,
-    ));
-    state.scale_mult = new_mult;
-    let _ = state
-        .window
-        .window()
-        .try_dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: effective,
-        });
+/// Replace the framebuffer DIB + window surface at `want_w x want_h`.
+/// The new DIB is allocated first and the old resources are only released
+/// once allocation succeeds; on failure the previous surface is kept intact.
+/// Repositions the window from the panel-home anchor so height changes stay
+/// inside the work area and collapsing returns to the home position.
+unsafe fn commit_surface(
+    hwnd: HWND,
+    state: &mut WindowState,
+    want_w: i32,
+    want_h: i32,
+    new_scale: Option<f32>,
+) -> bool {
+    if want_w <= 0 || want_h <= 0 {
+        return false;
+    }
+    let Some((mem_dc, dib, bits)) = create_dib(want_w, want_h) else {
+        return false;
+    };
+
+    let old_dc = state.mem_dc;
+    let old_dib = state.dib;
+    state.mem_dc = mem_dc;
+    state.dib = dib;
+    state.bits = bits;
+    state.buf_w = want_w as usize;
+    state.buf_h = want_h as usize;
+    let _ = DeleteDC(old_dc);
+    let _ = DeleteObject(HGDIOBJ(old_dib.0));
+
+    if let Some(effective) = new_scale {
+        state.scale = effective;
+        state.hud.set_galaxy(state.icons.galaxy.panel(
+            want_w as u32,
+            (LOGICAL_PANEL_H * effective).round() as u32,
+        ));
+        let _ = state
+            .window
+            .window()
+            .try_dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: effective,
+            });
+    }
     state
         .window
-        .set_size(PhysicalSize::new(width as u32, height as u32));
+        .set_size(PhysicalSize::new(want_w as u32, want_h as u32));
+
+    let (left, top) = placed_origin(
+        state.anchor_left,
+        state.anchor_top,
+        want_w,
+        want_h,
+        work_area(hwnd),
+    );
     let _ = SetWindowPos(
         hwnd,
         HWND::default(),
-        0,
-        0,
-        width,
-        height,
-        SWP_NOMOVE | SWP_NOZORDER,
+        left,
+        top,
+        want_w,
+        want_h,
+        SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    true
 }
 
-fn sync_properties(state: &mut WindowState, ui: &crate::ui_state::UiSnapshot) {
+unsafe fn apply_scale(hwnd: HWND, state: &mut WindowState, new_mult: f32) {
+    let effective = state.base_scale * new_mult;
+    let want_w = (LOGICAL_W * effective).round() as i32;
+    let want_h = (total_logical_height(state.assist_h) * effective).round() as i32;
+    if commit_surface(hwnd, state, want_w, want_h, Some(effective)) {
+        state.scale_mult = new_mult;
+    }
+}
+
+/// Show/hide or resize the assist block. Keeps the previous surface if the
+/// new DIB cannot be allocated and retries on the next tick.
+unsafe fn resize_for_layout(hwnd: HWND, state: &mut WindowState, want_assist_h: f32) {
+    let want_w = (LOGICAL_W * state.scale).round() as i32;
+    let want_h = (total_logical_height(want_assist_h) * state.scale).round() as i32;
+    if want_w == state.buf_w as i32 && want_h == state.buf_h as i32 {
+        state.assist_h = want_assist_h;
+        return;
+    }
+    if commit_surface(hwnd, state, want_w, want_h, None) {
+        state.assist_h = want_assist_h;
+    }
+}
+
+/// `(visible, mode, map_ok)` from the bridge assist snapshot. A map is only
+/// usable when it carries a full 160x90 RGBA frame.
+fn assist_view(assist: Option<&crate::bridge::Assist>) -> (bool, u8, bool) {
+    match assist {
+        Some(a) if a.mode == 1 => (true, 1, false),
+        Some(a) if a.mode == 2 => {
+            let map_ok = a
+                .map
+                .as_ref()
+                .is_some_and(|map| map.len() == 160 * 90 * 4);
+            (true, 2, map_ok)
+        }
+        _ => (false, 0, false),
+    }
+}
+
+fn desired_assist_height(assist: Option<&crate::bridge::Assist>) -> f32 {
+    let (visible, mode, map_ok) = assist_view(assist);
+    if visible {
+        assist_logical_height(mode, map_ok)
+    } else {
+        0.0
+    }
+}
+
+fn rgba_map_image(data: &[u8]) -> slint::Image {
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(160, 90);
+    let dst = buffer.make_mut_bytes();
+    let n = dst.len().min(data.len());
+    dst[..n].copy_from_slice(&data[..n]);
+    slint::Image::from_rgba8(buffer)
+}
+
+fn sync_properties(
+    state: &mut WindowState,
+    ui: &crate::ui_state::UiSnapshot,
+    assist: Option<&crate::bridge::Assist>,
+) {
     let displayed_progress = displayed_calibration_progress(state, ui);
     let progress_text = displayed_progress.round().clamp(0.0, 100.0) as u8;
 
@@ -600,6 +743,51 @@ fn sync_properties(state: &mut WindowState, ui: &crate::ui_state::UiSnapshot) {
         };
         hud.set_message(message.into());
     }
+
+    // ---- assist block (None => pure timer, all assist properties cleared) ----
+    let (visible, mode, map_ok) = assist_view(assist);
+    {
+        let hud = &state.hud;
+        hud.set_assist_visible(visible);
+        hud.set_assist_mode(mode as i32);
+        if let (true, Some(assist)) = (visible, assist) {
+            hud.set_assist_urgent(assist.urgent);
+            hud.set_assist_status(assist.status.as_str().into());
+            hud.set_assist_cue(assist.cue.as_str().into());
+            hud.set_assist_detail(if mode == 2 { assist.detail.as_str() } else { "" }.into());
+            hud.set_assist_tail(assist.tail.as_str().into());
+        } else {
+            hud.set_assist_urgent(false);
+            hud.set_assist_status("".into());
+            hud.set_assist_cue("".into());
+            hud.set_assist_detail("".into());
+            hud.set_assist_tail("".into());
+        }
+    }
+
+    // Map thumbnail: cached by `map_id`; only converted when the id changes.
+    // When the map/assist disappears, drop both the cache and the Slint image
+    // so no stale frame can linger after a disconnect.
+    let mut map_ready = false;
+    if visible && mode == 2 && map_ok {
+        if let Some(assist) = assist {
+            if let Some(map) = assist.map.as_ref() {
+                if state.map_cache_id != assist.map_id || state.map_cache.is_none() {
+                    let image = rgba_map_image(map.as_slice());
+                    state.hud.set_assist_map(image.clone());
+                    state.map_cache = Some(image);
+                    state.map_cache_id = assist.map_id;
+                }
+                map_ready = state.map_cache.is_some();
+            }
+        }
+    }
+    if !map_ready && (state.map_cache.is_some() || state.map_cache_id != 0) {
+        state.map_cache = None;
+        state.map_cache_id = 0;
+        state.hud.set_assist_map(slint::Image::default());
+    }
+    state.hud.set_assist_map_ready(map_ready);
 
     state.last_mode = ui.mode.clone();
 }
@@ -737,7 +925,7 @@ unsafe fn handle_mouse_move(hwnd: HWND, lparam: LPARAM) {
                 state.window_origin.y + dy,
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOZORDER,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
             return;
         }
@@ -776,6 +964,10 @@ unsafe fn handle_left_up(hwnd: HWND) {
             .try_dispatch_event(WindowEvent::PointerExited);
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_ok() {
+            // The panel sits at the window top, so the dragged top is the new
+            // panel-home anchor; collapsing returns here.
+            state.anchor_left = rect.left;
+            state.anchor_top = rect.top;
             let _ = state.command_tx.send(UiCommand::SaveOverlayPlacement {
                 x: rect.left,
                 y: rect.top,
@@ -830,5 +1022,12 @@ unsafe fn outer_area_should_pass_through(hwnd: HWND, state: &mut WindowState) ->
     let y = cursor.y - window_rect.top;
     let ui = state.state.snapshot().ui;
     let running = matches!(ui.mode, OverlayMode::Running);
-    outer_area_should_pass_through_at(x, y, state.scale, running, crate::bridge::connected())
+    outer_area_should_pass_through_at(
+        x,
+        y,
+        state.scale,
+        running,
+        crate::bridge::connected(),
+        state.assist_h,
+    )
 }
